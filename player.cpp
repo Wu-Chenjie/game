@@ -34,6 +34,10 @@ constexpr int REGION_RIGHT = 4;
 constexpr int MAX_HEAT = 4000;
 constexpr int REGION_REFERENCE_AREA = 52;
 constexpr int MAX_COMPETING_OCCUPANTS = 8;
+// Snapshot competition inputs are capped at 24 transitions and 8 occupants;
+// their maximum raw discounts are 24*12 and 8*40 heat points respectively.
+constexpr int MAX_REGION_TRANSITIONS = 24;
+constexpr int REGION_HYSTERESIS_MARGIN = 160;
 constexpr int VISION_LAST_ROUND = 499;
 constexpr int VISION_WIDE_VIEW_ROUND = 100;
 constexpr int VISIBLE_GOLD_VISION_CUTOFF = 6;
@@ -49,6 +53,8 @@ enum EnemyTiming {
 
 struct RegionMemory {
     int last_round;
+    int enter;
+    int leave;
     int generated;
     int collected;
     int remaining;
@@ -65,6 +71,7 @@ struct PersistentState {
     int vision_last_purchase_round;
     int vision_last_decision_round;
     int vision_last_decision_vp;
+    int committed_region;
     Position last_units[2];
     long long last_gold[2];
     int terrain[GRID_SIZE][GRID_SIZE];
@@ -119,6 +126,8 @@ struct Model {
                                     [GRID_SIZE];
     int miner_actor;
     int explorer_actor;
+    int committed_region;
+    int region_dynamic_confidence[REGION_COUNT];
     RegionMemory regions[REGION_COUNT];
 };
 
@@ -483,6 +492,17 @@ int stale_confidence(const int age) {
     return confidence < 4 ? 4 : confidence;
 }
 
+int region_snapshot_confidence(const int age) {
+    // Region snapshots are global but periodic: retain 100% on arrival, lose
+    // eight percentage points per round, and keep a 20% floor after ten
+    // rounds.  The integer [20, 100] bound prevents an old aggregate from
+    // becoming either a permanent target or an unbounded negative signal.
+    if (age <= 0) {
+        return 100;
+    }
+    return age >= 10 ? 20 : 100 - age * 8;
+}
+
 int region_area(const int region) {
     return region == REGION_CENTER ? 9 * 9 : 13 * 4;
 }
@@ -496,21 +516,28 @@ int snapshot_heat(const RegionStat& stat, const int region) {
         clamp_long_long(static_cast<long long>(stat.gold_remaining), 0, 500);
     const long long occupants =
         clamp_long_long(static_cast<long long>(stat.occupants), 0, 20);
+    const long long transitions = clamp_long_long(
+        static_cast<long long>(clamp_int(stat.enter, 0, 40)) +
+            clamp_int(stat.leave, 0, 40),
+        0, MAX_REGION_TRANSITIONS);
     // Generated and collected together measure proven turnover; remaining
-    // measures the opportunity that has not yet been consumed.  Normalize to
-    // the common 13x4 peripheral area so the 9x9 center does not win merely by
-    // containing more cells.  Competition is deliberately bounded: crowded
-    // regions are discounted, but a productive region never becomes bad just
-    // because the snapshot already saw many actors there.
+    // measures the opportunity that has not yet been consumed.  Enter/leave
+    // traffic and occupants are bounded competition costs, in the same raw
+    // weighted-coin heat points as the positive terms.  Every term is
+    // normalized to the common 52-cell peripheral area, so equal per-cell
+    // statistics produce equal integer heat in every region; the returned
+    // density remains inside [-4000, 4000].
     const long long throughput_and_opportunity =
         generated * 3 + collected * 2 + remaining * 5;
+    const long long competition =
+        transitions * 12 +
+        (occupants < MAX_COMPETING_OCCUPANTS ? occupants
+                                             : MAX_COMPETING_OCCUPANTS) *
+            40;
     const int area = region_area(region);
-    const long long normalized =
-        throughput_and_opportunity * REGION_REFERENCE_AREA / area;
-    const long long competing =
-        occupants < MAX_COMPETING_OCCUPANTS ? occupants
-                                            : MAX_COMPETING_OCCUPANTS;
-    const long long value = normalized - competing * 40;
+    const long long value =
+        (throughput_and_opportunity - competition) *
+        REGION_REFERENCE_AREA / area;
     return clamp_int(static_cast<int>(value), -MAX_HEAT, MAX_HEAT);
 }
 
@@ -523,6 +550,7 @@ void reset_persistent_state(PersistentState& state) {
     state.vision_last_purchase_round = -VISION_REFRESH_INTERVAL;
     state.vision_last_decision_round = -1;
     state.vision_last_decision_vp = 0;
+    state.committed_region = -1;
     for (int row = 0; row < GRID_SIZE; ++row) {
         for (int col = 0; col < GRID_SIZE; ++col) {
             state.terrain[row][col] = TERRAIN_UNKNOWN;
@@ -576,11 +604,35 @@ void observe_snapshot(const GameInput& input, PersistentState& state,
         const RegionStat& stat = input.snapshot.regions[index];
         RegionMemory& memory = state.regions[region_index];
         memory.last_round = round;
+        memory.enter = clamp_int(stat.enter, 0, 40);
+        memory.leave = clamp_int(stat.leave, 0, 40);
         memory.generated = clamp_int(stat.gold_generated, 0, 500);
         memory.collected = clamp_int(stat.gold_collected, 0, 500);
         memory.remaining = clamp_int(stat.gold_remaining, 0, 500);
         memory.occupants = clamp_int(stat.occupants, 0, 20);
         memory.heat = snapshot_heat(stat, region_index);
+    }
+
+    int best_region = 0;
+    for (int index = 1; index < REGION_COUNT; ++index) {
+        if (state.regions[index].heat > state.regions[best_region].heat) {
+            best_region = index;
+        }
+    }
+    if (state.regions[best_region].heat <= 0) {
+        state.committed_region = -1;
+    } else if (state.committed_region < 0 ||
+               state.committed_region >= REGION_COUNT) {
+        state.committed_region = best_region;
+    } else if (best_region != state.committed_region &&
+               (state.regions[state.committed_region].heat <= 0 ||
+                state.regions[best_region].heat >
+                    state.regions[state.committed_region].heat +
+                        REGION_HYSTERESIS_MARGIN)) {
+        // A challenger must lead by more than 160 heat points.  The margin is
+        // only 4% of the [-4000, 4000] heat range and never enters an economic
+        // score, but it prevents near-equal snapshots from flipping targets.
+        state.committed_region = best_region;
     }
     state.last_snapshot_begin = input.snapshot.window_begin;
     state.last_snapshot_end = input.snapshot.window_end;
@@ -773,6 +825,9 @@ Model make_model_with_memory(const GameInput* input,
             }
         }
         std::memcpy(model.regions, memory->regions, sizeof(model.regions));
+        model.committed_region = memory->committed_region;
+    } else {
+        model.committed_region = -1;
     }
 
     for (int enemy = 0; enemy < 2; ++enemy) {
@@ -850,6 +905,49 @@ int prefix_rectangle_sum(const int prefix[GRID_SIZE + 1][GRID_SIZE + 1],
            prefix[row_low][col_low];
 }
 
+int compute_region_dynamic_confidence(const Model& model, const int region) {
+    long long freshness_sum = 0;
+    int cells = 0;
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            if (region_for_position(Position{row, col}) != region ||
+                model.terrain[row][col] == TERRAIN_WALL) {
+                continue;
+            }
+            int last_dynamic_seen =
+                model.remembered_gold_last_seen[row][col];
+            if (model.remembered_bomb_last_seen[row][col] >
+                last_dynamic_seen) {
+                last_dynamic_seen =
+                    model.remembered_bomb_last_seen[row][col];
+            }
+            if (model.remembered_npc_last_seen[row][col] >
+                last_dynamic_seen) {
+                last_dynamic_seen = model.remembered_npc_last_seen[row][col];
+            }
+            if (model.remembered_enemy_last_seen[row][col] >
+                last_dynamic_seen) {
+                last_dynamic_seen =
+                    model.remembered_enemy_last_seen[row][col];
+            }
+            const int age = memory_age(model.round, last_dynamic_seen);
+            freshness_sum += model.current_visible[row][col]
+                                 ? 100
+                                 : stale_confidence(age);
+            ++cells;
+        }
+    }
+    if (cells == 0) {
+        return 50;
+    }
+    const int mean_freshness =
+        clamp_int(static_cast<int>(freshness_sum / cells), 0, 100);
+    // Snapshot `remaining` is itself current global evidence, so local dynamic
+    // fog may only halve its confidence.  Mapping mean freshness into the
+    // integer [50, 100] interval keeps this modifier bounded and symmetric.
+    return 50 + mean_freshness / 2;
+}
+
 long long compute_region_guidance(const Model& model,
                                   const Position& position) {
     long long value = 0;
@@ -859,12 +957,26 @@ long long compute_region_guidance(const Model& model,
             continue;
         }
         const int age = memory_age(model.round, region.last_round);
-        const int confidence = stale_confidence(age);
-        const int heat = region.heat * confidence / 100;
+        const int snapshot_confidence = region_snapshot_confidence(age);
+        const int dynamic_confidence =
+            model.region_dynamic_confidence[index];
+        long long committed_heat = region.heat;
+        if (model.committed_region >= 0 &&
+            index != model.committed_region && committed_heat > 0) {
+            // While a target is retained, competing positive signals lose at
+            // most the same 160-point margin.  Subtraction (instead of boosting
+            // the target) preserves the documented [-4000, 4000] heat bound.
+            committed_heat =
+                committed_heat > REGION_HYSTERESIS_MARGIN
+                    ? committed_heat - REGION_HYSTERESIS_MARGIN
+                    : 0;
+        }
+        const long long heat = committed_heat * snapshot_confidence *
+                               dynamic_confidence / 10000;
         const int distance = distance_to_region(position, index);
         const int closeness = 20 - (distance > 20 ? 20 : distance);
         if (closeness > 0) {
-            value += static_cast<long long>(heat) * closeness / 20;
+            value += heat * closeness / 20;
         }
     }
     return clamp_long_long(value, -MAX_HEAT, MAX_HEAT);
@@ -872,6 +984,17 @@ long long compute_region_guidance(const Model& model,
 
 long long region_guidance(const Model& model, const Position& position) {
     return model.region_guidance[position.row][position.col];
+}
+
+long long region_progress_value(const Model& model, const Position& origin,
+                                const Position& endpoint) {
+    // Beam nodes at every depth receive only their bounded change in regional
+    // guidance from the actor's start.  Thus intermediate progress can retain
+    // a useful route without repeatedly accumulating heat; endpoint scoring
+    // below remains the final joint-candidate signal.
+    return clamp_long_long(region_guidance(model, endpoint) -
+                               region_guidance(model, origin),
+                           -MAX_HEAT, MAX_HEAT);
 }
 
 long long visible_gold_near(const Model& model, const Position& position) {
@@ -899,6 +1022,10 @@ long long miner_preference(const Model& model, const int actor) {
 }
 
 void prepare_model_metrics(Model& model) {
+    for (int region = 0; region < REGION_COUNT; ++region) {
+        model.region_dynamic_confidence[region] =
+            compute_region_dynamic_confidence(model, region);
+    }
     int unknown_prefix[GRID_SIZE + 1][GRID_SIZE + 1]{};
     for (int row = 0; row < GRID_SIZE; ++row) {
         for (int col = 0; col < GRID_SIZE; ++col) {
@@ -1597,6 +1724,10 @@ long long path_node_rank(const Model& model, const PathNode& node,
         value += explorer_endpoint_value(model, endpoint) * 30;
         value += miner_endpoint_value(model, endpoint) * 4;
     }
+    // Progress is bounded to +/-4000 heat points, hence this beam-only term is
+    // bounded to +/-48000 rank points and remains far below one collected coin
+    // in the exact-economic portion of this preliminary rank.
+    value += region_progress_value(model, model.starts[actor], endpoint) * 12;
 
     value -= node.stats.bomb_loss * 1000000;
     value -= node.stats.trample_loss * 1000000;
