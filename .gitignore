@@ -1,0 +1,9 @@
+player.so
+tests/test_player
+tests/test_scenarios
+tests/fuzz_player
+*.o
+*.log
+.DS_Store
+__pycache__/
+*.pyc
