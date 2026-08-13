@@ -970,6 +970,137 @@ bool test_snapshot_throughput_and_visible_gold_priority() {
     return ok;
 }
 
+bool test_adaptive_region_density_freshness_and_hysteresis() {
+    RegionStat peripheral_density{};
+    peripheral_density.gold_generated = 52;
+    peripheral_density.gold_collected = 52;
+    peripheral_density.gold_remaining = 52;
+    RegionStat center_density{};
+    center_density.gold_generated = 81;
+    center_density.gold_collected = 81;
+    center_density.gold_remaining = 81;
+
+    RegionStat low_competition = peripheral_density;
+    RegionStat high_flow = peripheral_density;
+    high_flow.enter = 10;
+    high_flow.leave = 10;
+    RegionStat crowded = peripheral_density;
+    crowded.occupants = MAX_COMPETING_OCCUPANTS;
+
+    bool ok = true;
+    ok = check(snapshot_heat(peripheral_density, REGION_TOP) ==
+                   snapshot_heat(center_density, REGION_CENTER),
+               "equal per-cell snapshot statistics must produce equal heat") &&
+         ok;
+    ok = check(snapshot_heat(high_flow, REGION_TOP) <
+                       snapshot_heat(low_competition, REGION_TOP) &&
+                   snapshot_heat(crowded, REGION_TOP) <
+                       snapshot_heat(low_competition, REGION_TOP),
+               "enter/leave traffic and occupants must independently discount density") &&
+         ok;
+
+    GameInput current_input = blank_input();
+    GameInput fogged_input = fog_input();
+    const Model current_model = make_model(&current_input);
+    const Model fogged_model = make_model(&fogged_input);
+    ok = check(compute_region_dynamic_confidence(current_model, REGION_TOP) ==
+                       100 &&
+                   compute_region_dynamic_confidence(fogged_model,
+                                                     REGION_TOP) == 52,
+               "regional dynamic freshness must stay inside its documented bounds") &&
+         ok;
+
+    GameInput fresh = blank_input();
+    set_snapshot_region(fresh, REGION_TOP, 300, 200, 200, 0);
+    moveDecision(&fresh);
+    const Model fresh_model = make_model_with_memory(&fresh, &g_state);
+    const long long fresh_guidance =
+        region_guidance(fresh_model, Position{3, 8});
+
+    GameInput old = blank_input();
+    old.round = 10;
+    moveDecision(&old);
+    const Model old_model = make_model_with_memory(&old, &g_state);
+    const long long old_guidance =
+        region_guidance(old_model, Position{3, 8});
+    ok = check(fresh_guidance > old_guidance &&
+                   old_guidance * 5 <= fresh_guidance + 4,
+               "ten-round-old region evidence must decay to its bounded floor") &&
+         ok;
+
+    PersistentState state{};
+    reset_persistent_state(state);
+    GameInput first = blank_input();
+    set_snapshot_region(first, REGION_TOP, 100, 0, 0, 0);
+    observe_snapshot(first, state, 0);
+    GameInput close_challenger = blank_input();
+    set_snapshot_region(close_challenger, REGION_TOP, 100, 0, 0, 0);
+    close_challenger.snapshot.regions[REGION_RIGHT].gold_generated = 140;
+    observe_snapshot(close_challenger, state, 5);
+    const bool held_close_target = state.committed_region == REGION_TOP;
+    GameInput clear_challenger = close_challenger;
+    clear_challenger.snapshot.regions[REGION_RIGHT].gold_generated = 200;
+    observe_snapshot(clear_challenger, state, 10);
+    ok = check(held_close_target && state.committed_region == REGION_RIGHT,
+               "bounded hysteresis must hold a close target and yield to a clear lead") &&
+         ok;
+    return ok;
+}
+
+bool test_region_commitment_is_directional_and_symmetric() {
+    const int regions[REGION_COUNT] = {REGION_CENTER, REGION_TOP, REGION_LEFT,
+                                       REGION_BOTTOM, REGION_RIGHT};
+    const Position targets[REGION_COUNT] = {
+        Position{8, 8}, Position{3, 8}, Position{8, 3}, Position{13, 8},
+        Position{8, 13}};
+    const Position comparisons[REGION_COUNT] = {
+        Position{0, 0}, Position{13, 8}, Position{8, 13}, Position{3, 8},
+        Position{8, 3}};
+
+    bool ok = true;
+    for (int index = 0; index < REGION_COUNT; ++index) {
+        GameInput input = blank_input();
+        input.my_units[0] = Position{8, 8};
+        input.my_units[1] = Position{8, 9};
+        if (regions[index] == REGION_CENTER) {
+            input.my_units[0] = Position{2, 7};
+            input.my_units[1] = Position{2, 9};
+        }
+        set_snapshot_region(input, regions[index], 500, 500, 500, 0);
+        const GameOutput output = moveDecision(&input);
+        const Model model = make_model_with_memory(&input, &g_state);
+        Simulation simulation = make_simulation(model);
+        simulate(model, output.actions, output.k, output.order, simulation);
+        const int start_distance =
+            distance_to_region(model.starts[0], regions[index]) +
+            distance_to_region(model.starts[1], regions[index]);
+        const int end_distance =
+            distance_to_region(simulation.positions[0], regions[index]) +
+            distance_to_region(simulation.positions[1], regions[index]);
+        ok = check(region_guidance(model, targets[index]) >
+                           region_guidance(model, comparisons[index]) &&
+                       end_distance < start_distance,
+                   "the same hot snapshot must redirect progress toward its own region") &&
+             ok;
+    }
+
+    GameInput progress = blank_input();
+    progress.my_units[0] = Position{8, 8};
+    progress.my_units[1] = Position{8, 9};
+    set_snapshot_region(progress, REGION_TOP, 500, 500, 500, 0);
+    moveDecision(&progress);
+    const Model progress_model =
+        make_model_with_memory(&progress, &g_state);
+    ok = check(region_progress_value(progress_model, Position{8, 8},
+                                     Position{7, 8}) > 0 &&
+                   explorer_endpoint_value(progress_model, Position{3, 8}) >
+                       explorer_endpoint_value(progress_model,
+                                               Position{13, 8}),
+               "regional commitment must affect intermediate beam progress and final endpoints") &&
+         ok;
+    return ok;
+}
+
 void seed_vision_history(const Position& first, const Position& second) {
     GameInput seed = fog_input();
     seed.my_units[0] = first;
@@ -1273,6 +1404,8 @@ int main() {
     ok = test_exploration_targets_deduplicate_views() && ok;
     ok = test_snapshot_direction_and_region_boundaries() && ok;
     ok = test_snapshot_throughput_and_visible_gold_priority() && ok;
+    ok = test_adaptive_region_density_freshness_and_hysteresis() && ok;
+    ok = test_region_commitment_is_directional_and_symmetric() && ok;
     ok = test_selective_vision_policy() && ok;
     ok = test_vision_postprocess_preserves_plan() && ok;
     ok = test_vision_cooldown_budget_and_reset() && ok;
