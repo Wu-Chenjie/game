@@ -60,6 +60,22 @@ void add_snapshot(GameInput& input, const int hot_region) {
     input.snapshot.regions[hot_region].occupants = 0;
 }
 
+void set_snapshot_region(GameInput& input, const int region,
+                         const int generated, const int collected,
+                         const int remaining, const int occupants) {
+    input.snapshot_valid = 1;
+    input.snapshot.window_begin = input.round;
+    input.snapshot.window_end = input.round;
+    for (int index = 0; index < REGION_COUNT; ++index) {
+        input.snapshot.regions[index].id = index + 1;
+    }
+    RegionStat& stat = input.snapshot.regions[region];
+    stat.gold_generated = generated;
+    stat.gold_collected = collected;
+    stat.gold_remaining = remaining;
+    stat.occupants = occupants;
+}
+
 bool output_equal(const GameOutput& lhs, const GameOutput& rhs) {
     return std::memcmp(&lhs, &rhs, sizeof(GameOutput)) == 0;
 }
@@ -686,6 +702,96 @@ bool test_snapshot_direction_and_region_boundaries() {
     return ok;
 }
 
+bool test_snapshot_throughput_and_visible_gold_priority() {
+    RegionStat productive{};
+    productive.gold_generated = 400;
+    productive.gold_collected = 400;
+    productive.gold_remaining = 0;
+    productive.occupants = 20;
+    const int productive_heat = snapshot_heat(productive, REGION_TOP);
+
+    RegionStat exhausted_and_crowded{};
+    exhausted_and_crowded.gold_generated = 10;
+    exhausted_and_crowded.gold_collected = 0;
+    exhausted_and_crowded.gold_remaining = 10;
+    exhausted_and_crowded.occupants = 20;
+    const int exhausted_heat =
+        snapshot_heat(exhausted_and_crowded, REGION_LEFT);
+
+    RegionStat high_throughput{};
+    high_throughput.gold_generated = 300;
+    high_throughput.gold_collected = 250;
+    high_throughput.gold_remaining = 150;
+    high_throughput.occupants = 8;
+    const int high_heat = snapshot_heat(high_throughput, REGION_RIGHT);
+    const int center_heat = snapshot_heat(high_throughput, REGION_CENTER);
+
+    bool ok = true;
+    ok = check(productive_heat > 1000,
+               "high generated and collected totals must remain a clear positive signal") &&
+         ok;
+    ok = check(exhausted_heat < high_heat && high_heat > 0,
+               "a low-opportunity crowded region must not beat sustained throughput") &&
+         ok;
+    ok = check(center_heat > 0 && center_heat < high_heat &&
+                   high_heat <= MAX_HEAT,
+               "throughput heat must normalize region area and remain capped") &&
+         ok;
+
+    GameInput center = blank_input();
+    center.my_units[0] = Position{8, 7};
+    center.my_units[1] = Position{8, 10};
+    set_snapshot_region(center, REGION_CENTER, 300, 250, 150, 0);
+    const GameOutput center_output = moveDecision(&center);
+    const Model center_model = make_model_with_memory(&center, &g_state);
+    Simulation center_simulation = make_simulation(center_model);
+    simulate(center_model, center_output.actions, center_output.k,
+             center_output.order, center_simulation);
+
+    GameInput right = blank_input();
+    right.my_units[0] = Position{8, 7};
+    right.my_units[1] = Position{8, 10};
+    set_snapshot_region(right, REGION_RIGHT, 300, 250, 150, 0);
+    const GameOutput right_output = moveDecision(&right);
+    const Model right_model = make_model_with_memory(&right, &g_state);
+    Simulation right_simulation = make_simulation(right_model);
+    simulate(right_model, right_output.actions, right_output.k,
+             right_output.order, right_simulation);
+    const int center_columns = center_simulation.positions[0].col +
+                               center_simulation.positions[1].col;
+    const int right_columns = right_simulation.positions[0].col +
+                              right_simulation.positions[1].col;
+    const Position right_region{8, 13};
+    const Position inner_center{8, 7};
+    ok = check(!output_equal(center_output, right_output) &&
+                   right_columns > center_columns,
+               "moving the same throughput snapshot from center to a peripheral region must redirect the plan") &&
+         ok;
+    ok = check(miner_endpoint_value(right_model, right_region) >
+                       miner_endpoint_value(right_model, inner_center) &&
+                   explorer_endpoint_value(right_model, right_region) >
+                       explorer_endpoint_value(right_model, inner_center),
+               "positive peripheral throughput must guide both miner and explorer endpoints") &&
+         ok;
+
+    GameInput visible_gold = blank_input();
+    visible_gold.my_units[0] = Position{8, 8};
+    visible_gold.my_units[1] = Position{0, 0};
+    visible_gold.grid[8][14] = 100;
+    set_snapshot_region(visible_gold, REGION_LEFT, 500, 500, 500, 0);
+    const GameOutput gold_output = moveDecision(&visible_gold);
+    const Model gold_model = make_model_with_memory(&visible_gold, &g_state);
+    Simulation gold_simulation = make_simulation(gold_model);
+    const SimulationStats gold_stats =
+        simulate(gold_model, gold_output.actions, gold_output.k,
+                 gold_output.order, gold_simulation);
+    ok = check(gold_output.k == S && gold_stats.collected > 0 &&
+                   same_position(gold_simulation.positions[0], Position{8, 14}),
+               "six-step visible high-value gold must outrank the opposite snapshot hot region") &&
+         ok;
+    return ok;
+}
+
 bool test_endgame_weight_and_dynamic_roles() {
     GameInput early_input = fog_input();
     early_input.round = 100;
@@ -791,6 +897,7 @@ int main() {
     ok = test_dynamic_memory_is_discounted_and_reset() && ok;
     ok = test_exploration_targets_deduplicate_views() && ok;
     ok = test_snapshot_direction_and_region_boundaries() && ok;
+    ok = test_snapshot_throughput_and_visible_gold_priority() && ok;
     ok = test_endgame_weight_and_dynamic_roles() && ok;
     ok = test_deterministic_history_sequence() && ok;
     if (!ok) {
