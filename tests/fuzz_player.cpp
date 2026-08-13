@@ -182,7 +182,8 @@ bool legal(const GameOutput& output) {
         }
     }
     return output.k >= 0 && output.k <= S &&
-           (output.order == 0 || output.order == 1) && output.vp == 0;
+           (output.order == 0 || output.order == 1) && output.vp >= 0 &&
+           output.vp <= 2;
 }
 
 }  // namespace

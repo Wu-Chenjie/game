@@ -80,6 +80,11 @@ bool output_equal(const GameOutput& lhs, const GameOutput& rhs) {
     return std::memcmp(&lhs, &rhs, sizeof(GameOutput)) == 0;
 }
 
+bool plan_fields_equal(const GameOutput& lhs, const GameOutput& rhs) {
+    return std::memcmp(lhs.actions, rhs.actions, sizeof(lhs.actions)) == 0 &&
+           lhs.k == rhs.k && lhs.order == rhs.order;
+}
+
 bool output_is_legal(const GameOutput& output) {
     for (int index = 0; index < S; ++index) {
         if (output.actions[index] < 0 || output.actions[index] >= ACTION_COUNT) {
@@ -87,7 +92,8 @@ bool output_is_legal(const GameOutput& output) {
         }
     }
     return output.k >= 0 && output.k <= S &&
-           (output.order == 0 || output.order == 1) && output.vp == 0;
+           (output.order == 0 || output.order == 1) &&
+           output.vp >= 0 && output.vp <= 2;
 }
 
 bool check(const bool condition, const char* message) {
@@ -792,6 +798,135 @@ bool test_snapshot_throughput_and_visible_gold_priority() {
     return ok;
 }
 
+void seed_vision_history(const Position& first, const Position& second) {
+    GameInput seed = fog_input();
+    seed.my_units[0] = first;
+    seed.my_units[1] = second;
+    reveal_view(seed, first);
+    reveal_view(seed, second);
+    moveDecision(&seed);
+}
+
+void seed_known_map(const Position& first, const Position& second) {
+    GameInput seed = blank_input();
+    seed.my_units[0] = first;
+    seed.my_units[1] = second;
+    moveDecision(&seed);
+}
+
+GameInput vision_input(const int round, const int held_gold) {
+    GameInput input = fog_input();
+    input.round = round;
+    input.my_units[0] = Position{8, 8};
+    input.my_units[1] = Position{0, 0};
+    input.my_units_gold[0] = held_gold;
+    reveal_view(input, input.my_units[0]);
+    reveal_view(input, input.my_units[1]);
+    return input;
+}
+
+bool test_selective_vision_policy() {
+    bool ok = true;
+
+    seed_vision_history(Position{8, 8}, Position{0, 0});
+    GameInput early_drought = vision_input(1, VP2_COST);
+    const int early_vision3 =
+        incremental_vision_value(early_drought, g_state, 3);
+    const GameOutput early_output = moveDecision(&early_drought);
+    ok = check(early_vision3 > 0 && early_output.vp == 1,
+               "an early information drought must prefer affordable vp1 even when vp2 is affordable") &&
+         ok;
+
+    seed_vision_history(Position{8, 8}, Position{0, 0});
+    GameInput insufficient = vision_input(1, VP1_COST - 1);
+    const GameOutput insufficient_output = moveDecision(&insufficient);
+    ok = check(insufficient_output.vp == 0,
+               "vision must not be purchased when held gold cannot cover vp1") &&
+         ok;
+
+    seed_known_map(Position{8, 8}, Position{0, 0});
+    GameInput midgame_drought = vision_input(260, VP2_COST);
+    const int midgame_vision3 =
+        incremental_vision_value(midgame_drought, g_state, 3);
+    const int midgame_vision4 =
+        incremental_vision_value(midgame_drought, g_state, 4);
+    const GameOutput midgame_output = moveDecision(&midgame_drought);
+    ok = check(midgame_vision3 > 0 && midgame_vision4 > midgame_vision3 &&
+                   midgame_output.vp == 2,
+               "known terrain with stale dynamic information and a useful outer ring must prefer midgame vp2") &&
+         ok;
+
+    seed_known_map(Position{8, 8}, Position{8, 9});
+    GameInput overlap = fog_input();
+    overlap.round = 150;
+    overlap.my_units[0] = Position{8, 8};
+    overlap.my_units[1] = Position{8, 9};
+    overlap.my_units_gold[0] = VP2_COST;
+    reveal_view(overlap, overlap.my_units[0]);
+    reveal_view(overlap, overlap.my_units[1]);
+    const int overlap_vision3 =
+        incremental_vision_value(overlap, g_state, 3);
+    const int overlap_vision4 =
+        incremental_vision_value(overlap, g_state, 4);
+    ok = check(overlap_vision3 == 26 && overlap_vision4 == 60,
+               "two enlarged views must deduplicate overlap while retaining the radius-4 outer ring") &&
+         ok;
+
+    seed_vision_history(Position{8, 8}, Position{0, 0});
+    GameInput low_visible = vision_input(100, VP1_COST);
+    low_visible.grid[8][8] = 2;
+    const GameOutput low_visible_output = moveDecision(&low_visible);
+    ok = check(low_visible_output.vp == 1,
+               "low visible gold with significant radius-3 coverage may buy vp1") &&
+         ok;
+
+    seed_vision_history(Position{8, 8}, Position{0, 0});
+    GameInput high_visible = vision_input(100, 100);
+    high_visible.grid[8][8] = 3;
+    high_visible.grid[8][9] = 3;
+    const GameOutput high_visible_output = moveDecision(&high_visible);
+    ok = check(high_visible_output.vp == 0,
+               "six or more currently visible gold must suppress vision purchase") &&
+         ok;
+
+    seed_known_map(Position{8, 8}, Position{0, 0});
+    GameInput covered = blank_input();
+    covered.round = 200;
+    covered.my_units_gold[0] = 100;
+    const int covered_vision4 =
+        incremental_vision_value(covered, g_state, 4);
+    const GameOutput covered_output = moveDecision(&covered);
+    ok = check(covered_vision4 == 0 && covered_output.vp == 0,
+               "a fully current-visible enlarged view has no incremental coverage and must not buy") &&
+         ok;
+
+    seed_vision_history(Position{8, 8}, Position{0, 0});
+    GameInput final_round = vision_input(VISION_LAST_ROUND, 100);
+    const GameOutput final_output = moveDecision(&final_round);
+    ok = check(final_output.vp == 0,
+               "the final round must not buy next-round vision") &&
+         ok;
+    return ok;
+}
+
+bool test_vision_postprocess_preserves_plan() {
+    GameInput cases[3] = {vision_input(0, VP2_COST),
+                          vision_input(0, VP1_COST), blank_input()};
+    cases[1].grid[8][8] = 2;
+    cases[2].my_units_gold[0] = 100;
+    cases[2].grid[8][8] = 6;
+
+    bool ok = true;
+    for (int index = 0; index < 3; ++index) {
+        const GameOutput baseline = plan(&cases[index]);
+        const GameOutput with_vision = moveDecision(&cases[index]);
+        ok = check(plan_fields_equal(baseline, with_vision),
+                   "vision postprocessing must preserve actions, k, and order") &&
+             ok;
+    }
+    return ok;
+}
+
 bool test_endgame_weight_and_dynamic_roles() {
     GameInput early_input = fog_input();
     early_input.round = 100;
@@ -841,22 +976,26 @@ bool test_endgame_weight_and_dynamic_roles() {
 
 bool test_deterministic_history_sequence() {
     GameInput first = fog_input();
+    first.my_units_gold[0] = VP2_COST;
     reveal_view(first, first.my_units[0]);
     reveal_view(first, first.my_units[1]);
     const GameOutput first_output = moveDecision(&first);
     GameInput second = fog_input();
     second.round = 1;
+    second.my_units_gold[0] = VP2_COST;
     second.my_units[0] = Position{8, 9};
     reveal_view(second, second.my_units[0]);
     reveal_view(second, second.my_units[1]);
     const GameOutput second_output = moveDecision(&second);
 
     GameInput repeated_first = fog_input();
+    repeated_first.my_units_gold[0] = VP2_COST;
     reveal_view(repeated_first, repeated_first.my_units[0]);
     reveal_view(repeated_first, repeated_first.my_units[1]);
     const GameOutput repeated_first_output = moveDecision(&repeated_first);
     GameInput repeated_second = fog_input();
     repeated_second.round = 1;
+    repeated_second.my_units_gold[0] = VP2_COST;
     repeated_second.my_units[0] = Position{8, 9};
     reveal_view(repeated_second, repeated_second.my_units[0]);
     reveal_view(repeated_second, repeated_second.my_units[1]);
@@ -865,7 +1004,7 @@ bool test_deterministic_history_sequence() {
 
     bool ok = true;
     ok = check(output_is_legal(first_output) && output_is_legal(second_output),
-               "historical decisions must remain legal") &&
+               "historical decisions and vision purchases must remain legal") &&
          ok;
     ok = check(output_equal(first_output, repeated_first_output) &&
                    output_equal(second_output, repeated_second_output),
@@ -898,6 +1037,8 @@ int main() {
     ok = test_exploration_targets_deduplicate_views() && ok;
     ok = test_snapshot_direction_and_region_boundaries() && ok;
     ok = test_snapshot_throughput_and_visible_gold_priority() && ok;
+    ok = test_selective_vision_policy() && ok;
+    ok = test_vision_postprocess_preserves_plan() && ok;
     ok = test_endgame_weight_and_dynamic_roles() && ok;
     ok = test_deterministic_history_sequence() && ok;
     if (!ok) {
