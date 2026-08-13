@@ -106,6 +106,93 @@ bool test_repeated_pickup() {
     return ok;
 }
 
+bool test_fast_search_reaches_six_step_gold() {
+    GameInput input = blank_input();
+    input.my_units[0] = Position{8, 2};
+    input.my_units[1] = Position{0, 0};
+    input.grid[8][8] = 100;
+
+    const GameOutput output = moveDecision(&input);
+    const GameOutput repeated = moveDecision(&input);
+    const Model model = make_model_with_memory(&input, &g_state);
+    Simulation simulation = make_simulation(model);
+    const SimulationStats stats =
+        simulate(model, output.actions, output.k, output.order, simulation);
+
+    bool ok = true;
+    ok = check(output_is_legal(output),
+               "six-step gold-search output must be legal") &&
+         ok;
+    ok = check(output_equal(output, repeated),
+               "finite candidate generation must be byte-deterministic") &&
+         ok;
+    ok = check(output.k == 6 && stats.collected > 0 &&
+                   same_position(simulation.positions[0], Position{8, 8}),
+               "finite search must preserve a six-step path to visible high-value gold") &&
+         ok;
+    return ok;
+}
+
+bool test_fast_search_balances_safe_exploration() {
+    GameInput input = fog_input();
+    input.my_units[0] = Position{8, 4};
+    input.my_units[1] = Position{8, 12};
+    reveal_view(input, input.my_units[0]);
+    reveal_view(input, input.my_units[1]);
+
+    const GameOutput output = moveDecision(&input);
+    const Model model = make_model_with_memory(&input, &g_state);
+    Simulation simulation = make_simulation(model);
+    const SimulationStats stats =
+        simulate(model, output.actions, output.k, output.order, simulation);
+
+    bool ok = true;
+    ok = check(output_is_legal(output),
+               "balanced exploration output must be legal") &&
+         ok;
+    ok = check(output.k >= 1 && output.k <= 5,
+               "safe two-sided exploration must allocate actions to both roles") &&
+         ok;
+    ok = check(!same_position(simulation.positions[0], model.starts[0]) &&
+                   !same_position(simulation.positions[1], model.starts[1]) &&
+                   stats.moved_steps >= 2 &&
+                   model.unknown_view_count[simulation.positions[0].row]
+                                           [simulation.positions[0].col] >
+                       model.unknown_view_count[model.starts[0].row]
+                                               [model.starts[0].col] &&
+                   model.unknown_view_count[simulation.positions[1].row]
+                                           [simulation.positions[1].col] >
+                       model.unknown_view_count[model.starts[1].row]
+                                               [model.starts[1].col],
+               "safe two-sided exploration must advance both role views") &&
+         ok;
+    return ok;
+}
+
+bool test_full_tie_prefers_successful_movement() {
+    Candidate staying{};
+    Candidate moving{};
+    staying.k = 3;
+    moving.k = 3;
+    staying.order = 0;
+    moving.order = 0;
+    for (int index = 0; index < S; ++index) {
+        staying.actions[index] = 4;
+        moving.actions[index] = 4;
+    }
+    moving.actions[0] = 0;
+    moving.moved_steps = 1;
+
+    bool ok = true;
+    ok = check(better_candidate(moving, staying),
+               "a complete scoring tie must prefer more successful movement") &&
+         ok;
+    ok = check(!better_candidate(staying, moving),
+               "lexicographic order must not restore a meaningless stay plan") &&
+         ok;
+    return ok;
+}
+
 bool test_collision_then_continue() {
     GameInput input = blank_input();
     input.my_units[0] = Position{8, 8};
@@ -686,6 +773,9 @@ bool test_deterministic_history_sequence() {
 int main() {
     bool ok = true;
     ok = test_repeated_pickup() && ok;
+    ok = test_fast_search_reaches_six_step_gold() && ok;
+    ok = test_fast_search_balances_safe_exploration() && ok;
+    ok = test_full_tie_prefers_successful_movement() && ok;
     ok = test_collision_then_continue() && ok;
     ok = test_order_frees_square() && ok;
     ok = test_planner_uses_order_and_split() && ok;
