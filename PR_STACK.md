@@ -146,8 +146,6 @@ PR-03 已形成可审查、可回滚的远端 Draft PR；后续实战优化继�
 
 - `player.cpp`
 - `tests/test_player.cpp`
-- `tests/fuzz_player.cpp`（仅将 `vp` 合法性断言从固定 0 改为 `0..2`）
-- `tests/benchmark_player.cpp`（仅将 `vp` 合法性断言从固定 0 改为 `0..2`）
 - `BENCHMARK.md`
 
 边界：
@@ -191,6 +189,8 @@ PR-03 已形成可审查、可回滚的远端 Draft PR；后续实战优化继�
 
 - `player.cpp`
 - `tests/test_player.cpp`
+- `tests/fuzz_player.cpp`（仅将 `vp` 合法性断言从固定 0 改为 `0..2`）
+- `tests/benchmark_player.cpp`（仅将 `vp` 合法性断言从固定 0 改为 `0..2`）
 - `BENCHMARK.md`
 
 边界：
