@@ -26,6 +26,40 @@ GameInput blank_input() {
     return input;
 }
 
+GameInput fog_input() {
+    GameInput input = blank_input();
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            input.grid[row][col] = TERRAIN_UNKNOWN;
+        }
+    }
+    return input;
+}
+
+void reveal_view(GameInput& input, const Position& center) {
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            if (absolute_difference(center.row, row) <= VIEW_RADIUS &&
+                absolute_difference(center.col, col) <= VIEW_RADIUS) {
+                input.grid[row][col] = TERRAIN_FREE;
+            }
+        }
+    }
+}
+
+void add_snapshot(GameInput& input, const int hot_region) {
+    input.snapshot_valid = 1;
+    input.snapshot.window_begin = input.round;
+    input.snapshot.window_end = input.round;
+    for (int index = 0; index < REGION_COUNT; ++index) {
+        input.snapshot.regions[index].id = index + 1;
+    }
+    input.snapshot.regions[hot_region].gold_remaining = 400;
+    input.snapshot.regions[hot_region].gold_generated = 300;
+    input.snapshot.regions[hot_region].gold_collected = 0;
+    input.snapshot.regions[hot_region].occupants = 0;
+}
+
 bool output_equal(const GameOutput& lhs, const GameOutput& rhs) {
     return std::memcmp(&lhs, &rhs, sizeof(GameOutput)) == 0;
 }
@@ -211,6 +245,289 @@ bool test_legality_determinism_and_fallback() {
     return ok;
 }
 
+bool test_wall_memory_and_fog_timestamp() {
+    GameInput first = fog_input();
+    reveal_view(first, first.my_units[0]);
+    reveal_view(first, first.my_units[1]);
+    first.grid[8][9] = TERRAIN_WALL;
+    moveDecision(&first);
+    const int first_seen = g_state.terrain_last_seen[8][9];
+
+    GameInput second = fog_input();
+    second.round = 1;
+    moveDecision(&second);
+    const Model model = make_model_with_memory(&second, &g_state);
+    const int actions[S] = {3, 3, 3, 3, 3, 3};
+    Simulation simulation = make_simulation(model);
+    const SimulationStats stats =
+        simulate(model, actions, 6, 0, simulation);
+
+    bool ok = true;
+    ok = check(g_state.terrain[8][9] == TERRAIN_WALL,
+               "a wall seen in an earlier round must survive fog") &&
+         ok;
+    ok = check(g_state.terrain_last_seen[8][9] == first_seen &&
+                   first_seen == 0,
+               "fog must not refresh the static wall last-seen round") &&
+         ok;
+    ok = check(stats.moved_steps == 0 && simulation.positions[0].col == 8,
+               "a remembered wall must still block simulated movement") &&
+         ok;
+    return ok;
+}
+
+bool test_path_does_not_explore_along_the_way() {
+    GameInput first = fog_input();
+    reveal_view(first, first.my_units[0]);
+    reveal_view(first, first.my_units[1]);
+    moveDecision(&first);
+    const Model model = make_model_with_memory(&first, &g_state);
+    const int actions[S] = {3, 3, 3, 3, 3, 3};
+    Simulation simulation = make_simulation(model);
+    simulate(model, actions, 6, 0, simulation);
+
+    bool ok = true;
+    ok = check(simulation.positions[0].col == 14,
+               "the fixed path should reach its simulated endpoint") && ok;
+    ok = check(g_state.terrain[8][11] == TERRAIN_UNKNOWN,
+               "simulated path cells must not be marked explored") &&
+         ok;
+
+    GameInput second = fog_input();
+    second.round = 1;
+    second.my_units[0] = Position{8, 14};
+    reveal_view(second, second.my_units[0]);
+    reveal_view(second, second.my_units[1]);
+    moveDecision(&second);
+    ok = check(g_state.terrain[8][11] == TERRAIN_UNKNOWN,
+               "a path cell outside the endpoint view must remain unknown") &&
+         ok;
+    return ok;
+}
+
+bool test_dynamic_memory_is_discounted_and_reset() {
+    GameInput first = blank_input();
+    first.grid[8][9] = 10;
+    moveDecision(&first);
+
+    GameInput fogged = fog_input();
+    fogged.round = 1;
+    moveDecision(&fogged);
+    const Model fogged_model = make_model_with_memory(&fogged, &g_state);
+    const int actions[S] = {3, 4, 4, 4, 4, 4};
+    const Candidate stale_candidate =
+        evaluate_candidate(fogged_model, actions, 6, 0);
+
+    bool ok = true;
+    ok = check(fogged_model.dynamic_tiles[8][9] == 0,
+               "fogged historical gold must not be simulated as current gold") &&
+         ok;
+    ok = check(fogged_model.remembered_gold[8][9] == 10 &&
+                   fogged_model.stale_gold_hint[8][8] > 0,
+               "historical gold should remain as a discounted local hint") &&
+         ok;
+    ok = check(stale_candidate.final_gold == 0,
+               "discounted historical gold must not be added to current gold") &&
+         ok;
+
+    GameInput seeded = blank_input();
+    seeded.grid[8][9] = TERRAIN_WALL;
+    seeded.grid[8][7] = 17;
+    seeded.grid[8][6] = -3;
+    seeded.visible_enemies[0] = Position{8, 10};
+    seeded.num_visible_npcs = 3;
+    for (int index = 0; index < 3; ++index) {
+        seeded.visible_npcs[index].id = index + 1;
+        seeded.visible_npcs[index].pos = Position{8, 7};
+    }
+    moveDecision(&seeded);
+    GameInput advanced = fog_input();
+    advanced.round = 5;
+    moveDecision(&advanced);
+    GameInput rollback = fog_input();
+    rollback.round = 2;
+    moveDecision(&rollback);
+    ok = check(g_state.terrain[8][9] == TERRAIN_UNKNOWN &&
+                   g_state.gold[8][7] == 0 &&
+                   g_state.bomb_state[8][6] == BOMB_UNKNOWN,
+               "round rollback must clear static and dynamic memory") &&
+         ok;
+    ok = check(g_state.npc_last_seen[8][7] == -1 &&
+                   !g_state.enemy_present[8][10],
+               "round rollback must clear NPC and enemy memory") &&
+         ok;
+
+    GameInput reseeded = blank_input();
+    reseeded.grid[8][9] = TERRAIN_WALL;
+    moveDecision(&reseeded);
+    GameInput zero_reset = fog_input();
+    moveDecision(&zero_reset);
+    ok = check(g_state.terrain[8][9] == TERRAIN_UNKNOWN,
+               "round zero must reset the previous match memory") &&
+         ok;
+    return ok;
+}
+
+bool test_exploration_targets_deduplicate_views() {
+    GameInput input = fog_input();
+    input.my_units[0] = Position{8, 8};
+    input.my_units[1] = Position{8, 12};
+    reveal_view(input, input.my_units[0]);
+    reveal_view(input, input.my_units[1]);
+    const Model model = make_model(&input);
+    const int overlapping_actions[S] = {3, 3, 3, 2, 2, 2};
+    const int separated_actions[S] = {2, 2, 2, 3, 3, 3};
+    const Candidate overlapping =
+        evaluate_candidate(model, overlapping_actions, 3, 0);
+    const Candidate separated =
+        evaluate_candidate(model, separated_actions, 3, 0);
+
+    bool ok = true;
+    ok = check(model.view_overlap[8][11][8][9] >
+                   model.view_overlap[8][5][8][15],
+               "endpoint view overlap lookup must distinguish shared targets") &&
+         ok;
+    ok = check(separated.strategy_value > overlapping.strategy_value,
+               "exploration scoring must prefer deduplicated endpoint views") &&
+         ok;
+    return ok;
+}
+
+bool test_snapshot_direction_and_region_boundaries() {
+    bool ok = true;
+    ok = check(region_for_position(Position{4, 4}) == REGION_CENTER &&
+                   region_for_position(Position{3, 4}) == REGION_TOP &&
+                   region_for_position(Position{4, 3}) == REGION_LEFT &&
+                   region_for_position(Position{13, 4}) == REGION_BOTTOM &&
+                   region_for_position(Position{12, 13}) == REGION_RIGHT,
+               "snapshot regions must use the strict five-region partition") &&
+         ok;
+
+    GameInput top_base = fog_input();
+    top_base.my_units[0] = Position{8, 8};
+    top_base.my_units[1] = Position{8, 12};
+    reveal_view(top_base, top_base.my_units[0]);
+    reveal_view(top_base, top_base.my_units[1]);
+    moveDecision(&top_base);
+    GameInput top = top_base;
+    top.round = 5;
+    add_snapshot(top, REGION_TOP);
+    const GameOutput top_output = moveDecision(&top);
+    const Model top_model = make_model_with_memory(&top, &g_state);
+    Simulation top_simulation = make_simulation(top_model);
+    simulate(top_model, top_output.actions, top_output.k, top_output.order,
+             top_simulation);
+    const bool top_moves_up = top_simulation.positions[0].row < 8 ||
+                              top_simulation.positions[1].row < 8;
+
+    GameInput right_base = fog_input();
+    right_base.my_units[0] = Position{8, 8};
+    right_base.my_units[1] = Position{8, 12};
+    reveal_view(right_base, right_base.my_units[0]);
+    reveal_view(right_base, right_base.my_units[1]);
+    moveDecision(&right_base);
+    GameInput right = right_base;
+    right.round = 5;
+    add_snapshot(right, REGION_RIGHT);
+    const GameOutput right_output = moveDecision(&right);
+    const Model right_model = make_model_with_memory(&right, &g_state);
+    Simulation right_simulation = make_simulation(right_model);
+    simulate(right_model, right_output.actions, right_output.k,
+             right_output.order, right_simulation);
+    const bool right_moves_right = right_simulation.positions[0].col > 8 ||
+                                   right_simulation.positions[1].col > 12;
+
+    ok = check(g_state.regions[REGION_RIGHT].heat > 0,
+               "a valid snapshot must update the selected region heat") && ok;
+    ok = check(top_moves_up && right_moves_right &&
+                   !output_equal(top_output, right_output),
+               "high-value low-occupancy snapshots must bias direction") &&
+         ok;
+    return ok;
+}
+
+bool test_endgame_weight_and_dynamic_roles() {
+    GameInput early_input = fog_input();
+    early_input.round = 100;
+    early_input.my_units[0] = Position{8, 8};
+    early_input.my_units[1] = Position{8, 12};
+    reveal_view(early_input, early_input.my_units[0]);
+    reveal_view(early_input, early_input.my_units[1]);
+    GameInput late_input = early_input;
+    late_input.round = 430;
+    const Model early_model = make_model(&early_input);
+    const Model late_model = make_model(&late_input);
+    const int unknown_route[S] = {1, 1, 1, 1, 1, 1};
+    const Candidate early_candidate =
+        evaluate_candidate(early_model, unknown_route, 0, 0);
+    const Candidate late_candidate =
+        evaluate_candidate(late_model, unknown_route, 0, 0);
+
+    bool ok = true;
+    ok = check(exploration_weight(429) > exploration_weight(430),
+               "exploration weight must drop after round 430") &&
+         ok;
+    ok = check(early_candidate.strategy_value > late_candidate.strategy_value,
+               "the endgame must materially lower unknown exploration value") &&
+         ok;
+
+    GameInput left_high = blank_input();
+    left_high.my_units[0] = Position{8, 3};
+    left_high.my_units[1] = Position{8, 13};
+    left_high.my_units_gold[0] = 100;
+    const GameOutput left_output = moveDecision(&left_high);
+    const Model left_model = make_model_with_memory(&left_high, &g_state);
+
+    GameInput right_high = blank_input();
+    right_high.my_units[0] = Position{8, 3};
+    right_high.my_units[1] = Position{8, 13};
+    right_high.my_units_gold[1] = 100;
+    const GameOutput right_output = moveDecision(&right_high);
+    const Model right_model = make_model_with_memory(&right_high, &g_state);
+    ok = check(left_model.miner_actor == 1 && right_model.miner_actor == 0,
+               "miner/explorer assignment must respond to held gold") &&
+         ok;
+    ok = check(!output_equal(left_output, right_output),
+               "swapping held gold must be able to swap role-driven actions") &&
+         ok;
+    return ok;
+}
+
+bool test_deterministic_history_sequence() {
+    GameInput first = fog_input();
+    reveal_view(first, first.my_units[0]);
+    reveal_view(first, first.my_units[1]);
+    const GameOutput first_output = moveDecision(&first);
+    GameInput second = fog_input();
+    second.round = 1;
+    second.my_units[0] = Position{8, 9};
+    reveal_view(second, second.my_units[0]);
+    reveal_view(second, second.my_units[1]);
+    const GameOutput second_output = moveDecision(&second);
+
+    GameInput repeated_first = fog_input();
+    reveal_view(repeated_first, repeated_first.my_units[0]);
+    reveal_view(repeated_first, repeated_first.my_units[1]);
+    const GameOutput repeated_first_output = moveDecision(&repeated_first);
+    GameInput repeated_second = fog_input();
+    repeated_second.round = 1;
+    repeated_second.my_units[0] = Position{8, 9};
+    reveal_view(repeated_second, repeated_second.my_units[0]);
+    reveal_view(repeated_second, repeated_second.my_units[1]);
+    const GameOutput repeated_second_output =
+        moveDecision(&repeated_second);
+
+    bool ok = true;
+    ok = check(output_is_legal(first_output) && output_is_legal(second_output),
+               "historical decisions must remain legal") &&
+         ok;
+    ok = check(output_equal(first_output, repeated_first_output) &&
+                   output_equal(second_output, repeated_second_output),
+               "the same history and input sequence must be deterministic") &&
+         ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -222,6 +539,13 @@ int main() {
     ok = test_bomb_tradeoff() && ok;
     ok = test_npc_trample() && ok;
     ok = test_legality_determinism_and_fallback() && ok;
+    ok = test_wall_memory_and_fog_timestamp() && ok;
+    ok = test_path_does_not_explore_along_the_way() && ok;
+    ok = test_dynamic_memory_is_discounted_and_reset() && ok;
+    ok = test_exploration_targets_deduplicate_views() && ok;
+    ok = test_snapshot_direction_and_region_boundaries() && ok;
+    ok = test_endgame_weight_and_dynamic_roles() && ok;
+    ok = test_deterministic_history_sequence() && ok;
     if (!ok) {
         return 1;
     }
