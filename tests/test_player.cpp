@@ -191,6 +191,178 @@ bool test_fast_search_balances_safe_exploration() {
     return ok;
 }
 
+bool test_bounded_balanced_allocation() {
+    bool ok = true;
+
+    GameInput exploration = fog_input();
+    exploration.my_units[0] = Position{8, 4};
+    exploration.my_units[1] = Position{8, 12};
+    reveal_view(exploration, exploration.my_units[0]);
+    reveal_view(exploration, exploration.my_units[1]);
+    const GameOutput exploration_output = moveDecision(&exploration);
+    const Model exploration_model =
+        make_model_with_memory(&exploration, &g_state);
+    Simulation exploration_simulation = make_simulation(exploration_model);
+    const SimulationStats exploration_stats = simulate(
+        exploration_model, exploration_output.actions, exploration_output.k,
+        exploration_output.order, exploration_simulation);
+    ok = check(exploration_output.k >= 1 && exploration_output.k <= 5 &&
+                   exploration_stats.actor_moved_steps[0] > 0 &&
+                   exploration_stats.actor_moved_steps[1] > 0,
+               "safe exploration must give both actors successful movement") &&
+         ok;
+
+    GameInput dual_gold = blank_input();
+    dual_gold.my_units[0] = Position{8, 7};
+    dual_gold.my_units[1] = Position{0, 1};
+    dual_gold.grid[8][8] = 10;
+    dual_gold.grid[0][0] = 10;
+    const GameOutput dual_gold_output = moveDecision(&dual_gold);
+    const Model dual_gold_model =
+        make_model_with_memory(&dual_gold, &g_state);
+    Simulation dual_gold_simulation = make_simulation(dual_gold_model);
+    const SimulationStats dual_gold_stats =
+        simulate(dual_gold_model, dual_gold_output.actions,
+                 dual_gold_output.k, dual_gold_output.order,
+                 dual_gold_simulation);
+    ok = check(dual_gold_output.k >= 1 && dual_gold_output.k <= 5 &&
+                   dual_gold_stats.actor_moved_steps[0] > 0 &&
+                   dual_gold_stats.actor_moved_steps[1] > 0 &&
+                   dual_gold_stats.collected >= 14,
+               "two reachable gold piles must keep both actors active without losing collection") &&
+         ok;
+
+    GameInput six_step = blank_input();
+    six_step.my_units[0] = Position{8, 2};
+    six_step.my_units[1] = Position{0, 0};
+    six_step.grid[8][8] = 100;
+    const GameOutput six_step_output = moveDecision(&six_step);
+    const Model six_step_model =
+        make_model_with_memory(&six_step, &g_state);
+    Simulation six_step_simulation = make_simulation(six_step_model);
+    const SimulationStats six_step_stats = simulate(
+        six_step_model, six_step_output.actions, six_step_output.k,
+        six_step_output.order, six_step_simulation);
+    ok = check(six_step_output.k == S && six_step_stats.collected > 0 &&
+                   same_position(six_step_simulation.positions[0],
+                                 Position{8, 8}),
+               "a uniquely valuable six-step route must retain an extreme split") &&
+         ok;
+
+    GameInput blocked = six_step;
+    blocked.grid[0][1] = TERRAIN_WALL;
+    blocked.grid[1][0] = TERRAIN_WALL;
+    const GameOutput blocked_output = moveDecision(&blocked);
+    const Model blocked_model = make_model_with_memory(&blocked, &g_state);
+    Simulation blocked_simulation = make_simulation(blocked_model);
+    const SimulationStats blocked_stats =
+        simulate(blocked_model, blocked_output.actions, blocked_output.k,
+                 blocked_output.order, blocked_simulation);
+    ok = check(blocked_output.k == S && blocked_stats.collected > 0 &&
+                   blocked_stats.actor_moved_steps[1] == 0,
+               "a wall-bound teammate must not be forced an action allocation") &&
+         ok;
+
+    for (int hazard = 0; hazard < 3; ++hazard) {
+        GameInput risky = blank_input();
+        risky.my_units[0] = Position{8, 8};
+        risky.my_units[1] = Position{0, 0};
+        risky.my_units_gold[1] = 100;
+        risky.grid[1][0] = TERRAIN_WALL;
+        if (hazard == 0) {
+            risky.grid[0][1] = -3;
+        } else if (hazard == 1) {
+            risky.num_visible_npcs = 3;
+            for (int npc = 0; npc < 3; ++npc) {
+                risky.visible_npcs[npc].id = npc + 1;
+                risky.visible_npcs[npc].pos = Position{0, 1};
+            }
+        } else {
+            risky.visible_enemies[0] = Position{0, 1};
+        }
+        const GameOutput risky_output = moveDecision(&risky);
+        const Model risky_model = make_model_with_memory(&risky, &g_state);
+        Simulation risky_simulation = make_simulation(risky_model);
+        const SimulationStats risky_stats =
+            simulate(risky_model, risky_output.actions, risky_output.k,
+                     risky_output.order, risky_simulation);
+        ok = check(risky_stats.bomb_loss == 0 &&
+                       risky_stats.trample_loss == 0 &&
+                       risky_stats.actor_moved_steps[1] == 0,
+                   "shared-activity preference must not force bomb, NPC, or visible-enemy risk") &&
+             ok;
+    }
+
+    SimulationStats asymmetric{};
+    asymmetric.actor_moved_steps[0] = 1;
+    asymmetric.actor_moved_steps[1] = 3;
+    SimulationStats swapped = asymmetric;
+    swapped.actor_moved_steps[0] = asymmetric.actor_moved_steps[1];
+    swapped.actor_moved_steps[1] = asymmetric.actor_moved_steps[0];
+    ok = check(shared_safe_activity_bonus(asymmetric) > 0 &&
+                   shared_safe_activity_bonus(asymmetric) ==
+                       shared_safe_activity_bonus(swapped),
+               "shared-activity value must be invariant under actor exchange") &&
+         ok;
+    SimulationStats unsafe_activity = asymmetric;
+    unsafe_activity.unsafe_steps = 1;
+    ok = check(shared_safe_activity_bonus(unsafe_activity) == 0,
+               "an explicit hazard must suppress the shared-activity value") &&
+         ok;
+
+    Candidate economic_winner{};
+    Candidate strategic_balanced{};
+    economic_winner.k = S;
+    strategic_balanced.k = 3;
+    economic_winner.future_value = 1;
+    strategic_balanced.strategy_value = 1000000;
+    ok = check(better_candidate(economic_winner, strategic_balanced) &&
+                   !better_candidate(strategic_balanced, economic_winner),
+               "balanced strategy must not override even a future-gold difference") &&
+         ok;
+
+    GameInput labeled = blank_input();
+    labeled.my_units[0] = Position{8, 7};
+    labeled.my_units[1] = Position{8, 9};
+    labeled.my_units_gold[0] = 30;
+    labeled.my_units_gold[1] = 5;
+    labeled.grid[8][6] = 10;
+    labeled.grid[8][10] = 10;
+    const GameOutput labeled_output = moveDecision(&labeled);
+    const Model labeled_model = make_model_with_memory(&labeled, &g_state);
+    Simulation labeled_simulation = make_simulation(labeled_model);
+    const SimulationStats labeled_stats =
+        simulate(labeled_model, labeled_output.actions, labeled_output.k,
+                 labeled_output.order, labeled_simulation);
+
+    GameInput exchanged = labeled;
+    exchanged.my_units[0] = labeled.my_units[1];
+    exchanged.my_units[1] = labeled.my_units[0];
+    exchanged.my_units_gold[0] = labeled.my_units_gold[1];
+    exchanged.my_units_gold[1] = labeled.my_units_gold[0];
+    const GameOutput exchanged_output = moveDecision(&exchanged);
+    const Model exchanged_model =
+        make_model_with_memory(&exchanged, &g_state);
+    Simulation exchanged_simulation = make_simulation(exchanged_model);
+    const SimulationStats exchanged_stats = simulate(
+        exchanged_model, exchanged_output.actions, exchanged_output.k,
+        exchanged_output.order, exchanged_simulation);
+    ok = check(labeled_output.k == S - exchanged_output.k &&
+                   labeled_stats.actor_moved_steps[0] ==
+                       exchanged_stats.actor_moved_steps[1] &&
+                   labeled_stats.actor_moved_steps[1] ==
+                       exchanged_stats.actor_moved_steps[0] &&
+                   labeled_stats.collected == exchanged_stats.collected &&
+                   same_position(labeled_simulation.positions[0],
+                                 exchanged_simulation.positions[1]) &&
+                   same_position(labeled_simulation.positions[1],
+                                 exchanged_simulation.positions[0]),
+               "exchanging actor positions and held gold must exchange the chosen allocation") &&
+         ok;
+
+    return ok;
+}
+
 bool test_full_tie_prefers_successful_movement() {
     Candidate staying{};
     Candidate moving{};
@@ -1083,6 +1255,7 @@ int main() {
     ok = test_repeated_pickup() && ok;
     ok = test_fast_search_reaches_six_step_gold() && ok;
     ok = test_fast_search_balances_safe_exploration() && ok;
+    ok = test_bounded_balanced_allocation() && ok;
     ok = test_full_tie_prefers_successful_movement() && ok;
     ok = test_collision_then_continue() && ok;
     ok = test_order_frees_square() && ok;

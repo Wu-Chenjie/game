@@ -146,6 +146,8 @@ struct SimulationStats {
     long long soft_enemy_endpoint_penalty;
     bool enemy_collision_attempted;
     int moved_steps;
+    int actor_moved_steps[2];
+    int unsafe_steps;
 };
 
 struct Candidate {
@@ -1161,6 +1163,7 @@ void execute_step(const Model& model, Simulation& simulation, const int actor,
 
     simulation.positions[actor] = target;
     ++stats.moved_steps;
+    ++stats.actor_moved_steps[actor];
 
     if (model.terrain[target.row][target.col] == TERRAIN_UNKNOWN) {
         ++simulation.unknown_chain[actor];
@@ -1234,6 +1237,7 @@ void execute_step(const Model& model, Simulation& simulation, const int actor,
         set_dynamic_tile(model, simulation, target.row, target.col,
                          tile - static_cast<int>(pickup));
     } else if (tile == -3) {
+        ++stats.unsafe_steps;
         const long long loss = bomb_loss(simulation.gold[actor]);
         simulation.gold[actor] -= loss;
         stats.bomb_loss += loss;
@@ -1241,6 +1245,7 @@ void execute_step(const Model& model, Simulation& simulation, const int actor,
     }
 
     if (model.npc_count[target.row][target.col] >= 3) {
+        ++stats.unsafe_steps;
         const long long loss = trample_loss(simulation.gold[actor]);
         simulation.gold[actor] -= loss;
         stats.trample_loss += loss;
@@ -1351,6 +1356,23 @@ long long explorer_endpoint_value(const Model& model,
            model.hazard_hint[position.row][position.col] * 3;
 }
 
+long long shared_safe_activity_bonus(const SimulationStats& stats) {
+    const bool safely_active =
+        stats.actor_moved_steps[0] > 0 && stats.actor_moved_steps[1] > 0 &&
+        stats.unsafe_steps == 0 && stats.stale_hazard_penalty == 0 &&
+        stats.enemy_path_penalty == 0 &&
+        stats.enemy_endpoint_penalty == 0 &&
+        !stats.enemy_collision_attempted;
+    if (!safely_active) {
+        return 0;
+    }
+    const int shared_steps =
+        stats.actor_moved_steps[0] < stats.actor_moved_steps[1]
+            ? stats.actor_moved_steps[0]
+            : stats.actor_moved_steps[1];
+    return 96 + static_cast<long long>(shared_steps) * 48;
+}
+
 long long candidate_strategy_value(const Model& model,
                                    const Simulation& simulation,
                                    const SimulationStats& stats,
@@ -1388,6 +1410,15 @@ long long candidate_strategy_value(const Model& model,
     value -= stats.stale_hazard_penalty * 2;
     value -= stats.enemy_path_penalty * 2;
     value -= stats.enemy_endpoint_penalty * 2;
+
+    // Reward shared activity only inside the strategic score, after net gold,
+    // realized losses, and future gold have already been evaluated.  The
+    // reward is deliberately unavailable when either route encountered a
+    // known/stale hazard or enemy risk, so it cannot manufacture a reason to
+    // spend actions on an unsafe teammate route.  Taking the minimum makes
+    // the signal actor-symmetric and leaves k=0/6 legal whenever one actor's
+    // six-step route wins on an economic score.
+    value += shared_safe_activity_bonus(stats);
     if (timing == OUR_TURN_SECOND && model.enemy_count > 0) {
         value -= static_cast<long long>(
                      enemy_soft_risk_at(model, miner_position, timing) +
