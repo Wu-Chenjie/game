@@ -1,9 +1,9 @@
 // player.cpp — GoldRush 2.0 确定性核心联合规划器
 //
-// 每轮枚举 5^6 个动作序列、7 个分割点和 2 种己方执行顺序。
+// 每轮枚举完整的 5^6 个动作序列、7 个分割点和 2 种己方执行顺序。
 // 当前回合规则仍按可见信息精确模拟；跨回合静态/动态记忆、快照热度和
-// 探索评分在联合搜索的终态上提供确定性 tie-break。敌方预测和视野购买
-// 不在本层实现。
+// 探索评分在联合搜索的终态上提供确定性 tie-break。动态候选状态只记录
+// 本候选实际修改过的格子，敌方先后手用有界双场景混合处理。
 //
 // 编译: make -> 生成 player.so
 #include <cstring>
@@ -23,12 +23,18 @@ constexpr int BOMB_UNKNOWN = -1;
 constexpr int BOMB_ABSENT = 0;
 constexpr int BOMB_PRESENT = 1;
 constexpr int VIEW_RADIUS = 2;
+constexpr int ENEMY_MAX_STEPS = S;
 constexpr int REGION_CENTER = 0;
 constexpr int REGION_TOP = 1;
 constexpr int REGION_LEFT = 2;
 constexpr int REGION_BOTTOM = 3;
 constexpr int REGION_RIGHT = 4;
 constexpr int MAX_HEAT = 4000;
+
+enum EnemyTiming {
+    OUR_TURN_FIRST = 0,   // 当前敌格仍被敌方占用，进入即硬碰撞。
+    OUR_TURN_SECOND = 1,  // 敌方已行动，原敌格可进入，但风险只软计分。
+};
 
 struct RegionMemory {
     int last_round;
@@ -72,6 +78,12 @@ struct Model {
     int dynamic_tiles[GRID_SIZE][GRID_SIZE];
     int npc_count[GRID_SIZE][GRID_SIZE];
     bool enemy_block[GRID_SIZE][GRID_SIZE];
+    Position enemy_positions[2];
+    int enemy_count;
+    bool enemy_soft_active;
+    unsigned char enemy_reachable[GRID_SIZE][GRID_SIZE];
+    unsigned char enemy_competition[GRID_SIZE][GRID_SIZE];
+    unsigned char enemy_memory_soft[GRID_SIZE][GRID_SIZE];
     int remembered_gold[GRID_SIZE][GRID_SIZE];
     int remembered_gold_last_seen[GRID_SIZE][GRID_SIZE];
     int remembered_bomb_state[GRID_SIZE][GRID_SIZE];
@@ -84,6 +96,8 @@ struct Model {
     long long stale_gold_hint[GRID_SIZE][GRID_SIZE];
     long long hazard_hint[GRID_SIZE][GRID_SIZE];
     long long region_guidance[GRID_SIZE][GRID_SIZE];
+    long long nearby_gold_value[GRID_SIZE][GRID_SIZE];
+    long long nearby_gold_value_hard[GRID_SIZE][GRID_SIZE];
     int central_distance[GRID_SIZE][GRID_SIZE];
     unsigned char view_overlap[GRID_SIZE][GRID_SIZE][GRID_SIZE][GRID_SIZE];
     unsigned char unknown_view_overlap[GRID_SIZE][GRID_SIZE][GRID_SIZE]
@@ -96,10 +110,10 @@ struct Model {
 struct Simulation {
     Position positions[2];
     long long gold[2];
-    int dynamic_tiles[GRID_SIZE][GRID_SIZE];
     int changed_count;
     int changed_rows[S];
     int changed_cols[S];
+    int changed_values[S];
     int unknown_chain[2];
 };
 
@@ -109,6 +123,13 @@ struct SimulationStats {
     long long trample_loss;
     long long unknown_path_penalty;
     long long stale_hazard_penalty;
+    long long enemy_path_penalty;
+    long long enemy_competition_penalty;
+    long long enemy_endpoint_penalty;
+    long long soft_enemy_path_penalty;
+    long long soft_enemy_competition_penalty;
+    long long soft_enemy_endpoint_penalty;
+    bool enemy_collision_attempted;
     int moved_steps;
 };
 
@@ -122,6 +143,17 @@ struct Candidate {
     long long future_value;
     long long strategy_value;
     int moved_steps;
+    long long hard_final_gold;
+    long long soft_final_gold;
+};
+
+struct ScenarioEvaluation {
+    Simulation simulation;
+    SimulationStats stats;
+    long long final_gold;
+    long long total_loss;
+    long long future_value;
+    long long strategy_value;
 };
 
 bool in_bounds(const int row, const int col) {
@@ -165,7 +197,7 @@ int absolute_difference(const int lhs, const int rhs) {
     return lhs > rhs ? lhs - rhs : rhs - lhs;
 }
 
-int region_for_position(const Position& position) {
+[[maybe_unused]] int region_for_position(const Position& position) {
     if (!in_bounds(position.row, position.col)) {
         return -1;
     }
@@ -211,21 +243,45 @@ int distance_to_region(const Position& position, const int region) {
     if (!in_bounds(position.row, position.col)) {
         return GRID_SIZE * 2;
     }
-    int best = GRID_SIZE * 2;
-    for (int row = 0; row < GRID_SIZE; ++row) {
-        for (int col = 0; col < GRID_SIZE; ++col) {
-            const Position candidate{row, col};
-            if (region_for_position(candidate) != region) {
-                continue;
-            }
-            const int distance = absolute_difference(position.row, row) +
-                                 absolute_difference(position.col, col);
-            if (distance < best) {
-                best = distance;
-            }
-        }
+    int row_low = 0;
+    int row_high = GRID_SIZE - 1;
+    int col_low = 0;
+    int col_high = GRID_SIZE - 1;
+    switch (region) {
+        case REGION_CENTER:
+            row_low = 4;
+            row_high = 12;
+            col_low = 4;
+            col_high = 12;
+            break;
+        case REGION_TOP:
+            row_high = 3;
+            col_high = 12;
+            break;
+        case REGION_LEFT:
+            row_low = 4;
+            col_high = 3;
+            break;
+        case REGION_BOTTOM:
+            row_low = 13;
+            col_low = 4;
+            break;
+        case REGION_RIGHT:
+            row_high = 12;
+            col_low = 13;
+            break;
+        default:
+            return GRID_SIZE * 2;
     }
-    return best;
+    const int row_distance =
+        position.row < row_low
+            ? row_low - position.row
+            : (position.row > row_high ? position.row - row_high : 0);
+    const int col_distance =
+        position.col < col_low
+            ? col_low - position.col
+            : (position.col > col_high ? position.col - col_high : 0);
+    return row_distance + col_distance;
 }
 
 int memory_age(const int current_round, const int last_seen) {
@@ -523,6 +579,10 @@ Model make_model_with_memory(const GameInput* input,
         if (in_bounds(position.row, position.col)) {
             model.enemy_block[position.row][position.col] = true;
             model.current_visible[position.row][position.col] = true;
+            if (model.enemy_count < 2) {
+                model.enemy_positions[model.enemy_count] = position;
+                ++model.enemy_count;
+            }
         }
     }
 
@@ -614,22 +674,7 @@ long long region_guidance(const Model& model, const Position& position) {
 }
 
 long long visible_gold_near(const Model& model, const Position& position) {
-    long long value = 0;
-    for (int row = 0; row < GRID_SIZE; ++row) {
-        for (int col = 0; col < GRID_SIZE; ++col) {
-            const int amount = model.dynamic_tiles[row][col];
-            if (amount <= 0) {
-                continue;
-            }
-            const int distance = absolute_difference(position.row, row) +
-                                 absolute_difference(position.col, col);
-            if (distance <= 3 && model.terrain[row][col] != TERRAIN_WALL &&
-                !model.enemy_block[row][col]) {
-                value += static_cast<long long>(amount) * 10 / (distance + 1);
-            }
-        }
-    }
-    return value;
+    return model.nearby_gold_value_hard[position.row][position.col];
 }
 
 long long miner_preference(const Model& model, const int actor) {
@@ -729,6 +774,63 @@ void prepare_model_metrics(Model& model) {
             model.hazard_hint[row][col] = clamp_long_long(hazard, 0, 1000);
             model.region_guidance[row][col] =
                 compute_region_guidance(model, endpoint);
+
+            long long nearby_gold = 0;
+            long long nearby_gold_hard = 0;
+            const int row_low = row - 3 > 0 ? row - 3 : 0;
+            const int row_high = row + 3 < GRID_SIZE ? row + 3 : GRID_SIZE - 1;
+            const int col_low = col - 3 > 0 ? col - 3 : 0;
+            const int col_high = col + 3 < GRID_SIZE ? col + 3 : GRID_SIZE - 1;
+            for (int gold_row = row_low; gold_row <= row_high; ++gold_row) {
+                for (int gold_col = col_low; gold_col <= col_high;
+                     ++gold_col) {
+                    const int distance =
+                        absolute_difference(row, gold_row) +
+                        absolute_difference(col, gold_col);
+                    const int amount = model.dynamic_tiles[gold_row][gold_col];
+                    if (distance > 3 || amount <= 0 ||
+                        model.terrain[gold_row][gold_col] == TERRAIN_WALL) {
+                        continue;
+                    }
+                    const long long contribution =
+                        static_cast<long long>(amount) * 10 / (distance + 1);
+                    nearby_gold += contribution;
+                    if (!model.enemy_block[gold_row][gold_col]) {
+                        nearby_gold_hard += contribution;
+                    }
+                }
+            }
+            model.nearby_gold_value[row][col] = nearby_gold;
+            model.nearby_gold_value_hard[row][col] = nearby_gold_hard;
+
+            int reachable = 0;
+            for (int enemy = 0; enemy < model.enemy_count; ++enemy) {
+                const Position enemy_position = model.enemy_positions[enemy];
+                const int distance =
+                    absolute_difference(row, enemy_position.row) +
+                    absolute_difference(col, enemy_position.col);
+                if (distance <= ENEMY_MAX_STEPS) {
+                    ++reachable;
+                }
+            }
+            model.enemy_reachable[row][col] =
+                static_cast<unsigned char>(reachable);
+            int competition = reachable * 22;
+            if (model.enemy_block[row][col]) {
+                competition += 30;
+            }
+            model.enemy_competition[row][col] =
+                static_cast<unsigned char>(clamp_int(competition, 0, 90));
+
+            if (model.remembered_enemy[row][col] &&
+                !model.enemy_block[row][col]) {
+                const int age = memory_age(
+                    model.round, model.remembered_enemy_last_seen[row][col]);
+                model.enemy_memory_soft[row][col] =
+                    static_cast<unsigned char>(
+                        24 * stale_confidence(age) / 100);
+                model.enemy_soft_active = true;
+            }
         }
     }
 
@@ -773,35 +875,66 @@ Simulation make_simulation(const Model& model) {
     simulation.positions[1] = model.starts[1];
     simulation.gold[0] = model.starting_gold[0];
     simulation.gold[1] = model.starting_gold[1];
-    std::memcpy(simulation.dynamic_tiles, model.dynamic_tiles,
-                sizeof(simulation.dynamic_tiles));
     return simulation;
 }
 
-void mark_dynamic_changed(Simulation& simulation, const int row,
-                          const int col) {
+int dynamic_change_index(const Simulation& simulation, const int row,
+                         const int col) {
     for (int index = 0; index < simulation.changed_count; ++index) {
         if (simulation.changed_rows[index] == row &&
             simulation.changed_cols[index] == col) {
-            return;
+            return index;
         }
     }
+    return -1;
+}
+
+int dynamic_tile_at(const Model& model, const Simulation& simulation,
+                    const int row, const int col) {
+    const int change_index = dynamic_change_index(simulation, row, col);
+    return change_index >= 0 ? simulation.changed_values[change_index]
+                             : model.dynamic_tiles[row][col];
+}
+
+void set_dynamic_tile(const Model& model, Simulation& simulation,
+                      const int row, const int col, const int value) {
+    const int change_index = dynamic_change_index(simulation, row, col);
+    if (change_index >= 0) {
+        simulation.changed_values[change_index] = value;
+        return;
+    }
+    if (value == model.dynamic_tiles[row][col]) {
+        return;
+    }
     if (simulation.changed_count < S) {
-        simulation.changed_rows[simulation.changed_count] = row;
-        simulation.changed_cols[simulation.changed_count] = col;
+        const int index = simulation.changed_count;
+        simulation.changed_rows[index] = row;
+        simulation.changed_cols[index] = col;
+        simulation.changed_values[index] = value;
         ++simulation.changed_count;
     }
 }
 
+int enemy_soft_risk_at(const Model& model, const Position& position,
+                       const EnemyTiming timing) {
+    int risk = model.enemy_memory_soft[position.row][position.col];
+    if (timing == OUR_TURN_SECOND) {
+        risk += model.enemy_competition[position.row][position.col];
+    }
+    return clamp_int(risk, 0, 100);
+}
+
 bool blocked_target(const Model& model, const Simulation& simulation,
-                    const int actor, const Position& target) {
+                    const int actor, const Position& target,
+                    const EnemyTiming timing = OUR_TURN_FIRST) {
     if (!in_bounds(target.row, target.col)) {
         return true;
     }
     if (model.terrain[target.row][target.col] == TERRAIN_WALL) {
         return true;
     }
-    if (model.enemy_block[target.row][target.col]) {
+    if (timing == OUR_TURN_FIRST &&
+        model.enemy_block[target.row][target.col]) {
         return true;
     }
     return same_position(target, simulation.positions[1 - actor]);
@@ -809,14 +942,21 @@ bool blocked_target(const Model& model, const Simulation& simulation,
 
 void execute_step(const Model& model, Simulation& simulation, const int actor,
                   const int action, const int sequence_index,
-                  SimulationStats& stats) {
+                  SimulationStats& stats,
+                  const EnemyTiming timing = OUR_TURN_FIRST) {
     if (action == 4) {
         return;
     }
 
     const Position current = simulation.positions[actor];
     const Position target{current.row + DR[action], current.col + DC[action]};
-    if (blocked_target(model, simulation, actor, target)) {
+    if (blocked_target(model, simulation, actor, target, timing)) {
+        if (timing == OUR_TURN_FIRST && model.enemy_count > 0 &&
+            in_bounds(target.row, target.col) &&
+            model.terrain[target.row][target.col] != TERRAIN_WALL &&
+            model.enemy_block[target.row][target.col]) {
+            stats.enemy_collision_attempted = true;
+        }
         return;
     }
 
@@ -831,6 +971,21 @@ void execute_step(const Model& model, Simulation& simulation, const int actor,
             simulation.unknown_chain[actor] * 4;
     } else {
         simulation.unknown_chain[actor] = 0;
+    }
+
+    int enemy_risk = 0;
+    if (model.enemy_count > 0 || model.enemy_soft_active) {
+        enemy_risk = enemy_soft_risk_at(model, target, timing);
+        if (enemy_risk > 0) {
+            stats.enemy_path_penalty += enemy_risk / 4 + 1;
+        }
+    }
+    if (timing == OUR_TURN_FIRST && model.enemy_count > 0) {
+        const int soft_risk =
+            enemy_soft_risk_at(model, target, OUR_TURN_SECOND);
+        if (soft_risk > 0) {
+            stats.soft_enemy_path_penalty += soft_risk / 4 + 1;
+        }
     }
 
     if (!model.current_visible[target.row][target.col]) {
@@ -860,19 +1015,30 @@ void execute_step(const Model& model, Simulation& simulation, const int actor,
         }
     }
 
-    int& tile = simulation.dynamic_tiles[target.row][target.col];
+    const int tile = dynamic_tile_at(model, simulation, target.row, target.col);
     if (tile > 0) {
-        mark_dynamic_changed(simulation, target.row, target.col);
         const long long pickup = pickup_amount(tile);
         simulation.gold[actor] += pickup;
         stats.collected += pickup;
-        tile -= static_cast<int>(pickup);
+        if (enemy_risk > 0) {
+            stats.enemy_competition_penalty +=
+                pickup * enemy_risk / 100;
+        }
+        if (timing == OUR_TURN_FIRST && model.enemy_count > 0) {
+            const int soft_risk =
+                enemy_soft_risk_at(model, target, OUR_TURN_SECOND);
+            if (soft_risk > 0) {
+                stats.soft_enemy_competition_penalty +=
+                    pickup * soft_risk / 100;
+            }
+        }
+        set_dynamic_tile(model, simulation, target.row, target.col,
+                         tile - static_cast<int>(pickup));
     } else if (tile == -3) {
-        mark_dynamic_changed(simulation, target.row, target.col);
         const long long loss = bomb_loss(simulation.gold[actor]);
         simulation.gold[actor] -= loss;
         stats.bomb_loss += loss;
-        tile = 0;
+        set_dynamic_tile(model, simulation, target.row, target.col, 0);
     }
 
     if (model.npc_count[target.row][target.col] >= 3) {
@@ -884,56 +1050,70 @@ void execute_step(const Model& model, Simulation& simulation, const int actor,
 
 void execute_actor(const Model& model, Simulation& simulation, const int actor,
                    const int actions[S], const int k,
-                   SimulationStats& stats) {
+                   SimulationStats& stats,
+                   const EnemyTiming timing = OUR_TURN_FIRST) {
     const int begin = actor == 0 ? 0 : k;
     const int end = actor == 0 ? k : S;
     for (int index = begin; index < end; ++index) {
         const int local_index = index - begin;
         execute_step(model, simulation, actor, actions[index], local_index,
-                     stats);
+                     stats, timing);
     }
 }
 
 SimulationStats simulate(const Model& model, const int actions[S], const int k,
-                         const int order, Simulation& simulation) {
+                         const int order, Simulation& simulation,
+                         const EnemyTiming timing = OUR_TURN_FIRST) {
     SimulationStats stats{};
     const int first = order;
     const int second = 1 - order;
-    execute_actor(model, simulation, first, actions, k, stats);
-    execute_actor(model, simulation, second, actions, k, stats);
+    execute_actor(model, simulation, first, actions, k, stats, timing);
+    execute_actor(model, simulation, second, actions, k, stats, timing);
+    if (model.enemy_count > 0 || model.enemy_soft_active) {
+        stats.enemy_endpoint_penalty =
+            enemy_soft_risk_at(model, simulation.positions[0], timing) +
+            enemy_soft_risk_at(model, simulation.positions[1], timing);
+    }
+    if (timing == OUR_TURN_FIRST && model.enemy_count > 0) {
+        stats.soft_enemy_endpoint_penalty =
+            enemy_soft_risk_at(model, simulation.positions[0], OUR_TURN_SECOND) +
+            enemy_soft_risk_at(model, simulation.positions[1], OUR_TURN_SECOND);
+    }
     return stats;
 }
 
 long long remaining_gold_value(const Model& model, const Simulation& simulation,
-                               const int actor) {
+                               const int actor,
+                               const EnemyTiming timing = OUR_TURN_FIRST) {
     const Position origin = simulation.positions[actor];
-    long long value = 0;
-    for (int row = 0; row < GRID_SIZE; ++row) {
-        for (int col = 0; col < GRID_SIZE; ++col) {
-            const int amount = simulation.dynamic_tiles[row][col];
-            if (amount <= 0) {
-                continue;
-            }
-            const int distance = (origin.row > row ? origin.row - row
-                                                    : row - origin.row) +
-                                 (origin.col > col ? origin.col - col
-                                                   : col - origin.col);
-            if (distance > 3 || model.terrain[row][col] == -1 ||
-                model.enemy_block[row][col]) {
-                continue;
-            }
-            // This is a deliberately small tie-break value. Exact coins
-            // collected this turn always dominate it through final_gold.
-            value += (static_cast<long long>(amount) * 10) / (distance + 1);
+    long long value =
+        timing == OUR_TURN_FIRST
+            ? model.nearby_gold_value_hard[origin.row][origin.col]
+            : model.nearby_gold_value[origin.row][origin.col];
+    for (int index = 0; index < simulation.changed_count; ++index) {
+        const int row = simulation.changed_rows[index];
+        const int col = simulation.changed_cols[index];
+        const int distance = absolute_difference(origin.row, row) +
+                             absolute_difference(origin.col, col);
+        if (distance > 3 || model.terrain[row][col] == TERRAIN_WALL ||
+            (timing == OUR_TURN_FIRST && model.enemy_block[row][col])) {
+            continue;
         }
+        const int before = model.dynamic_tiles[row][col];
+        const int after = simulation.changed_values[index];
+        value += static_cast<long long>(after > 0 ? after : 0) * 10 /
+                     (distance + 1) -
+                 static_cast<long long>(before > 0 ? before : 0) * 10 /
+                     (distance + 1);
     }
     return value;
 }
 
 long long candidate_future_value(const Model& model,
-                                 const Simulation& simulation) {
-    return remaining_gold_value(model, simulation, 0) +
-           remaining_gold_value(model, simulation, 1);
+                                 const Simulation& simulation,
+                                 const EnemyTiming timing = OUR_TURN_FIRST) {
+    return remaining_gold_value(model, simulation, 0, timing) +
+           remaining_gold_value(model, simulation, 1, timing);
 }
 
 int exploration_weight(const int round) {
@@ -973,7 +1153,8 @@ long long explorer_endpoint_value(const Model& model,
 
 long long candidate_strategy_value(const Model& model,
                                    const Simulation& simulation,
-                                   const SimulationStats& stats) {
+                                   const SimulationStats& stats,
+                                   const EnemyTiming timing = OUR_TURN_FIRST) {
     const Position& miner_position =
         simulation.positions[model.miner_actor];
     const Position& explorer_position =
@@ -993,7 +1174,63 @@ long long candidate_strategy_value(const Model& model,
     value -= static_cast<long long>(unknown_overlap) * (weight + 2);
     value -= stats.unknown_path_penalty * 3;
     value -= stats.stale_hazard_penalty * 2;
+    value -= stats.enemy_path_penalty * 2;
+    value -= stats.enemy_endpoint_penalty * 2;
+    if (timing == OUR_TURN_SECOND && model.enemy_count > 0) {
+        value -= static_cast<long long>(
+                     enemy_soft_risk_at(model, miner_position, timing) +
+                     enemy_soft_risk_at(model, explorer_position, timing)) *
+                 2;
+    }
     return value;
+}
+
+ScenarioEvaluation evaluate_scenario(const Model& model, const int actions[S],
+                                     const int k, const int order,
+                                     const EnemyTiming timing) {
+    ScenarioEvaluation evaluation{};
+    evaluation.simulation = make_simulation(model);
+    evaluation.stats =
+        simulate(model, actions, k, order, evaluation.simulation, timing);
+    evaluation.final_gold = evaluation.simulation.gold[0] +
+                            evaluation.simulation.gold[1] -
+                            evaluation.stats.enemy_competition_penalty;
+    evaluation.total_loss = evaluation.stats.bomb_loss +
+                            evaluation.stats.trample_loss +
+                            evaluation.stats.enemy_competition_penalty;
+    evaluation.future_value =
+        candidate_future_value(model, evaluation.simulation, timing);
+    evaluation.strategy_value = candidate_strategy_value(
+        model, evaluation.simulation, evaluation.stats, timing);
+    return evaluation;
+}
+
+ScenarioEvaluation derive_soft_scenario(const Model& model,
+                                        const ScenarioEvaluation& hard) {
+    ScenarioEvaluation soft = hard;
+    soft.stats.enemy_path_penalty = hard.stats.soft_enemy_path_penalty;
+    soft.stats.enemy_competition_penalty =
+        hard.stats.soft_enemy_competition_penalty;
+    soft.stats.enemy_endpoint_penalty =
+        hard.stats.soft_enemy_endpoint_penalty;
+    soft.stats.enemy_collision_attempted = false;
+    soft.final_gold = hard.simulation.gold[0] + hard.simulation.gold[1] -
+                      soft.stats.enemy_competition_penalty;
+    soft.total_loss = hard.stats.bomb_loss + hard.stats.trample_loss +
+                      soft.stats.enemy_competition_penalty;
+    soft.future_value =
+        candidate_future_value(model, hard.simulation, OUR_TURN_SECOND);
+    soft.strategy_value = candidate_strategy_value(
+        model, hard.simulation, soft.stats, OUR_TURN_SECOND);
+    return soft;
+}
+
+long long bounded_enemy_mix(const long long first, const long long second) {
+    const long long low = first < second ? first : second;
+    const long long high = first > second ? first : second;
+    // Keep a conservative edge for the unknown timing while retaining a
+    // bounded amount of value from the scenario in which the enemy moved.
+    return low + (high - low) * 3 / 8;
 }
 
 bool lexicographically_less(const int lhs[S], const int rhs[S]) {
@@ -1037,21 +1274,35 @@ bool better_candidate(const Candidate& candidate, const Candidate& best) {
 
 Candidate evaluate_candidate(const Model& model, const int actions[S],
                              const int k, const int order) {
-    Simulation simulation = make_simulation(model);
-    const SimulationStats stats =
-        simulate(model, actions, k, order, simulation);
+    const ScenarioEvaluation hard =
+        evaluate_scenario(model, actions, k, order, OUR_TURN_FIRST);
+    const ScenarioEvaluation soft =
+        model.enemy_count == 0
+            ? hard
+            : (hard.stats.enemy_collision_attempted
+                   ? evaluate_scenario(model, actions, k, order,
+                                       OUR_TURN_SECOND)
+                   : derive_soft_scenario(model, hard));
 
     Candidate candidate{};
     std::memcpy(candidate.actions, actions, sizeof(candidate.actions));
     candidate.k = k;
     candidate.order = order;
-    candidate.final_gold = simulation.gold[0] + simulation.gold[1];
-    candidate.collected = stats.collected;
-    candidate.total_loss = stats.bomb_loss + stats.trample_loss;
-    candidate.future_value = candidate_future_value(model, simulation);
+    candidate.final_gold =
+        bounded_enemy_mix(hard.final_gold, soft.final_gold);
+    candidate.collected = bounded_enemy_mix(hard.stats.collected,
+                                            soft.stats.collected);
+    candidate.total_loss =
+        bounded_enemy_mix(hard.total_loss, soft.total_loss);
+    candidate.future_value =
+        bounded_enemy_mix(hard.future_value, soft.future_value);
     candidate.strategy_value =
-        candidate_strategy_value(model, simulation, stats);
-    candidate.moved_steps = stats.moved_steps;
+        bounded_enemy_mix(hard.strategy_value, soft.strategy_value);
+    candidate.moved_steps = hard.stats.moved_steps < soft.stats.moved_steps
+                                ? hard.stats.moved_steps
+                                : soft.stats.moved_steps;
+    candidate.hard_final_gold = hard.final_gold;
+    candidate.soft_final_gold = soft.final_gold;
     return candidate;
 }
 
@@ -1088,7 +1339,10 @@ GameOutput plan(const GameInput* input) {
         }
 
         for (int k = 0; k <= S; ++k) {
-            for (int order = 0; order <= 1; ++order) {
+            // With one actor receiving all six actions, the other actor is
+            // idle; swapping the execution order is a strict duplicate.
+            const int order_count = (k == 0 || k == S) ? 1 : 2;
+            for (int order = 0; order < order_count; ++order) {
                 const Candidate candidate =
                     evaluate_candidate(model, actions, k, order);
                 if (!found || better_candidate(candidate, best)) {
