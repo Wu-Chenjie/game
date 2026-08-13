@@ -146,6 +146,8 @@ PR-03 已形成可审查、可回滚的远端 Draft PR；后续实战优化继�
 
 - `player.cpp`
 - `tests/test_player.cpp`
+- `tests/fuzz_player.cpp`（仅将 `vp` 合法性断言从固定 0 改为 `0..2`）
+- `tests/benchmark_player.cpp`（仅将 `vp` 合法性断言从固定 0 改为 `0..2`）
 - `BENCHMARK.md`
 
 边界：
@@ -201,6 +203,8 @@ PR-03 已形成可审查、可回滚的远端 Draft PR；后续实战优化继�
 - 不使用固定地图、对手、榜单身份或联网信息，不通过固定周期模拟购买率；
 - 不改动作、`k`、`order` 的候选生成与评分，不改区域热度、敌方时序、风险
   权重或状态重置。
+- fuzz 与 benchmark 的输入生成、样本数、计时和 checksum 口径不得改变；测试
+  基础设施只解除旧的 `vp==0` 假设。
 
 验收：
 
