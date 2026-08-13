@@ -39,6 +39,8 @@ constexpr int VISION_WIDE_VIEW_ROUND = 100;
 constexpr int VISIBLE_GOLD_VISION_CUTOFF = 6;
 constexpr int VP1_COST = 2;
 constexpr int VP2_COST = 3;
+constexpr int VISION_REFRESH_INTERVAL = 6;
+constexpr int VISION_MATCH_BUDGET = 250;
 
 enum EnemyTiming {
     OUR_TURN_FIRST = 0,   // 当前敌格仍被敌方占用，进入即硬碰撞。
@@ -59,6 +61,10 @@ struct PersistentState {
     int last_round;
     int last_snapshot_begin;
     int last_snapshot_end;
+    int vision_spent;
+    int vision_last_purchase_round;
+    int vision_last_decision_round;
+    int vision_last_decision_vp;
     Position last_units[2];
     long long last_gold[2];
     int terrain[GRID_SIZE][GRID_SIZE];
@@ -275,6 +281,12 @@ int incremental_vision_value(const GameInput& input,
     return value;
 }
 
+bool vision_purchase_affordable(const PersistentState& state,
+                                const long long held_gold,
+                                const int cost) {
+    return held_gold >= cost && state.vision_spent <= VISION_MATCH_BUDGET - cost;
+}
+
 int choose_vision_purchase(const GameInput* input,
                            const PersistentState& state) {
     if (input == nullptr || !state.initialized ||
@@ -290,6 +302,15 @@ int choose_vision_purchase(const GameInput* input,
         return 0;
     }
 
+    // A purchased widened observation arrives next round.  Its refreshed
+    // terrain/dynamic information remains useful for several decisions, so
+    // buying again before five intervening rounds have elapsed has poor
+    // marginal value even if the ordinary 5x5 view still reports fog.
+    if (state.vision_last_purchase_round >= 0 &&
+        round - state.vision_last_purchase_round < VISION_REFRESH_INTERVAL) {
+        return 0;
+    }
+
     const int visible_gold = visible_gold_for_vision(*input);
     if (visible_gold >= VISIBLE_GOLD_VISION_CUTOFF) {
         return 0;
@@ -299,7 +320,7 @@ int choose_vision_purchase(const GameInput* input,
                         1000000) +
         clamp_long_long(static_cast<long long>(input->my_units_gold[1]), 0,
                         1000000);
-    if (held_gold < VP1_COST) {
+    if (!vision_purchase_affordable(state, held_gold, VP1_COST)) {
         return 0;
     }
 
@@ -324,7 +345,8 @@ int choose_vision_purchase(const GameInput* input,
         if (round < VISION_WIDE_VIEW_ROUND) {
             return vision3 > 0 ? 1 : 0;
         }
-        if (held_gold >= VP2_COST && vision4 >= 6 && outer_gain >= 3) {
+        if (vision_purchase_affordable(state, held_gold, VP2_COST) &&
+            vision4 >= 6 && outer_gain >= 3) {
             return 2;
         }
         if (vision3 > 0) {
@@ -343,7 +365,8 @@ int choose_vision_purchase(const GameInput* input,
         18 + visible_gold * 6 + endgame_penalty * 4;
     const int vp2_outer_threshold =
         8 + visible_gold * 2 + endgame_penalty * 2;
-    if (held_gold >= VP2_COST && vision4 >= vp2_total_threshold &&
+    if (vision_purchase_affordable(state, held_gold, VP2_COST) &&
+        vision4 >= vp2_total_threshold &&
         outer_gain >= vp2_outer_threshold) {
         return 2;
     }
@@ -495,6 +518,9 @@ void reset_persistent_state(PersistentState& state) {
     state.last_round = -1;
     state.last_snapshot_begin = -1;
     state.last_snapshot_end = -1;
+    state.vision_last_purchase_round = -VISION_REFRESH_INTERVAL;
+    state.vision_last_decision_round = -1;
+    state.vision_last_decision_vp = 0;
     for (int row = 0; row < GRID_SIZE; ++row) {
         for (int col = 0; col < GRID_SIZE; ++col) {
             state.terrain[row][col] = TERRAIN_UNKNOWN;
@@ -1731,7 +1757,24 @@ GameOutput plan(const GameInput* input) {
 extern "C" GameOutput moveDecision(const GameInput* input) {
     try {
         GameOutput output = plan(input);
+        if (input == nullptr) {
+            return output;
+        }
+        const int round = clamp_int(input->round, 0, VISION_LAST_ROUND);
+        // Hosts and tests may repeat a decision call for the same round.  The
+        // byte-identical cached vp avoids charging the per-match budget twice.
+        if (g_state.vision_last_decision_round == round) {
+            output.vp = g_state.vision_last_decision_vp;
+            return output;
+        }
         output.vp = choose_vision_purchase(input, g_state);
+        g_state.vision_last_decision_round = round;
+        g_state.vision_last_decision_vp = output.vp;
+        if (output.vp == 1 || output.vp == 2) {
+            const int cost = output.vp == 1 ? VP1_COST : VP2_COST;
+            g_state.vision_spent += cost;
+            g_state.vision_last_purchase_round = round;
+        }
         return output;
     } catch (...) {
         return fallback_output();

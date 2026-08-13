@@ -927,6 +927,69 @@ bool test_vision_postprocess_preserves_plan() {
     return ok;
 }
 
+bool test_vision_cooldown_budget_and_reset() {
+    GameInput first = vision_input(0, 100);
+    const GameOutput first_output = moveDecision(&first);
+    const int spent_after_first = g_state.vision_spent;
+
+    GameInput consecutive = vision_input(1, 100);
+    const GameOutput consecutive_output = moveDecision(&consecutive);
+    const int last_purchase_after_consecutive =
+        g_state.vision_last_purchase_round;
+
+    GameInput refreshed_stale = vision_input(VISION_REFRESH_INTERVAL, 100);
+    const GameOutput refreshed_output = moveDecision(&refreshed_stale);
+    const int spent_after_refresh = g_state.vision_spent;
+    const GameOutput repeated_refresh = moveDecision(&refreshed_stale);
+
+    bool ok = true;
+    ok = check(first_output.vp == 1 && spent_after_first == VP1_COST,
+               "the first useful early information purchase must consume its estimated budget") &&
+         ok;
+    ok = check(consecutive_output.vp == 0 &&
+                   last_purchase_after_consecutive == 0,
+               "the same information drought must not trigger purchases on consecutive rounds") &&
+         ok;
+    ok = check(refreshed_output.vp == 1 &&
+                   spent_after_refresh == VP1_COST * 2,
+               "persistent information drought may buy again after refreshed information becomes stale") &&
+         ok;
+    ok = check(output_equal(refreshed_output, repeated_refresh) &&
+                   g_state.vision_spent == spent_after_refresh,
+               "repeating a round must reuse vp deterministically without charging budget twice") &&
+         ok;
+
+    GameInput reset = blank_input();
+    reset.grid[8][8] = VISIBLE_GOLD_VISION_CUTOFF;
+    reset.my_units_gold[0] = 100;
+    const GameOutput reset_output = moveDecision(&reset);
+    ok = check(reset_output.vp == 0 && g_state.vision_spent == 0 &&
+                   g_state.vision_last_purchase_round ==
+                       -VISION_REFRESH_INTERVAL,
+               "a new match must clear vision cooldown and accumulated budget") &&
+         ok;
+
+    g_state.vision_spent = VISION_MATCH_BUDGET - 1;
+    g_state.vision_last_purchase_round = -VISION_REFRESH_INTERVAL;
+    g_state.vision_last_decision_round = -1;
+    GameInput budget_limited = vision_input(100, 100);
+    const GameOutput budget_output = moveDecision(&budget_limited);
+    ok = check(budget_output.vp == 0 &&
+                   g_state.vision_spent == VISION_MATCH_BUDGET - 1,
+               "a purchase must not exceed the cumulative per-match vision budget") &&
+         ok;
+
+    g_state.vision_spent = 0;
+    g_state.vision_last_purchase_round = -VISION_REFRESH_INTERVAL;
+    g_state.vision_last_decision_round = -1;
+    GameInput poor = vision_input(101, VP1_COST - 1);
+    const GameOutput poor_output = moveDecision(&poor);
+    ok = check(poor_output.vp == 0 && g_state.vision_spent == 0,
+               "held gold must cover the selected vision fee") &&
+         ok;
+    return ok;
+}
+
 bool test_endgame_weight_and_dynamic_roles() {
     GameInput early_input = fog_input();
     early_input.round = 100;
@@ -1039,6 +1102,7 @@ int main() {
     ok = test_snapshot_throughput_and_visible_gold_priority() && ok;
     ok = test_selective_vision_policy() && ok;
     ok = test_vision_postprocess_preserves_plan() && ok;
+    ok = test_vision_cooldown_budget_and_reset() && ok;
     ok = test_endgame_weight_and_dynamic_roles() && ok;
     ok = test_deterministic_history_sequence() && ok;
     if (!ok) {
