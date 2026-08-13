@@ -206,6 +206,13 @@ bool same_position(const Position& lhs, const Position& rhs) {
     return lhs.row == rhs.row && lhs.col == rhs.col;
 }
 
+bool valid_unit_layout(const GameInput* input) {
+    return input != nullptr &&
+           in_bounds(input->my_units[0].row, input->my_units[0].col) &&
+           in_bounds(input->my_units[1].row, input->my_units[1].col) &&
+           !same_position(input->my_units[0], input->my_units[1]);
+}
+
 long long ceil_fraction(const long long value, const int numerator,
                         const int denominator) {
     if (value <= 0) {
@@ -733,16 +740,11 @@ void prepare_model_metrics(Model& model);
 Model make_model_with_memory(const GameInput* input,
                              const PersistentState* memory) {
     Model model{};
-    if (input == nullptr) {
+    if (!valid_unit_layout(input)) {
         return model;
     }
 
-    model.valid = in_bounds(input->my_units[0].row, input->my_units[0].col) &&
-                  in_bounds(input->my_units[1].row, input->my_units[1].col) &&
-                  !same_position(input->my_units[0], input->my_units[1]);
-    if (!model.valid) {
-        return model;
-    }
+    model.valid = true;
 
     model.round = input->round < 0 ? 0 : input->round;
     model.starts[0] = input->my_units[0];
@@ -1854,12 +1856,14 @@ GameOutput fallback_output() {
 }
 
 GameOutput plan(const GameInput* input) {
-    if (input != nullptr) {
-        observe_input(input);
+    // Reject an invalid unit layout before any persistent observation.  In
+    // particular, do not feed arbitrary coordinates to reset heuristics or
+    // let a malformed host call corrupt the next valid round's memory.
+    if (!valid_unit_layout(input)) {
+        return fallback_output();
     }
-    const Model model = make_model_with_memory(input, input != nullptr
-                                                           ? &g_state
-                                                           : nullptr);
+    observe_input(input);
+    const Model model = make_model_with_memory(input, &g_state);
     if (!model.valid) {
         return fallback_output();
     }
@@ -1919,7 +1923,7 @@ GameOutput plan(const GameInput* input) {
 extern "C" GameOutput moveDecision(const GameInput* input) {
     try {
         GameOutput output = plan(input);
-        if (input == nullptr) {
+        if (!valid_unit_layout(input)) {
             return output;
         }
         const int round = clamp_int(input->round, 0, VISION_LAST_ROUND);
