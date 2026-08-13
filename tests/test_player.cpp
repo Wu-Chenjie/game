@@ -1,5 +1,6 @@
 #include <cstring>
 #include <iostream>
+#include <limits>
 
 #include "../player.cpp"
 
@@ -621,6 +622,7 @@ bool test_legality_determinism_and_fallback() {
 
     const GameOutput first = moveDecision(&input);
     const GameOutput second = moveDecision(&input);
+    const PersistentState before_null = g_state;
     const GameOutput fallback = moveDecision(nullptr);
 
     bool ok = true;
@@ -634,6 +636,102 @@ bool test_legality_determinism_and_fallback() {
     }
     ok = check(fallback.k == 3 && fallback.order == 0 && fallback.vp == 0,
                "fallback must be the fixed stay/k=3/order=0/vp=0 result") && ok;
+    ok = check(std::memcmp(&g_state, &before_null, sizeof(g_state)) == 0,
+               "null input fallback must not mutate persistent state") &&
+         ok;
+    return ok;
+}
+
+bool test_invalid_input_is_state_neutral_and_extremes_are_safe() {
+    reset_persistent_state(g_state);
+    GameInput seed = blank_input();
+    seed.grid[8][9] = TERRAIN_WALL;
+    seed.grid[8][7] = 9;
+    moveDecision(&seed);
+    const PersistentState before_invalid = g_state;
+
+    GameInput invalid = seed;
+    invalid.round = 1;
+    invalid.my_units[0] =
+        Position{std::numeric_limits<int>::min(),
+                 std::numeric_limits<int>::max()};
+    invalid.my_units[1] = invalid.my_units[0];
+    invalid.num_visible_npcs = std::numeric_limits<int>::max();
+    invalid.snapshot_valid = 1;
+    invalid.snapshot.window_begin = std::numeric_limits<int>::min();
+    invalid.snapshot.window_end = std::numeric_limits<int>::max();
+    const GameOutput invalid_output = moveDecision(&invalid);
+
+    bool ok = true;
+    ok = check(output_is_legal(invalid_output),
+               "invalid unit coordinates must return a legal fallback") &&
+         ok;
+    for (int index = 0; index < S; ++index) {
+        ok = check(invalid_output.actions[index] == 4,
+                   "invalid input fallback actions must all stay") &&
+             ok;
+    }
+    ok = check(invalid_output.k == 3 && invalid_output.order == 0 &&
+                   invalid_output.vp == 0,
+               "invalid input must return the fixed fallback") &&
+         ok;
+    ok = check(std::memcmp(&g_state, &before_invalid, sizeof(g_state)) == 0,
+               "invalid input must not mutate persistent state") &&
+         ok;
+
+    GameInput overlapping = seed;
+    overlapping.round = 1;
+    overlapping.my_units[1] = overlapping.my_units[0];
+    const GameOutput overlapping_output = moveDecision(&overlapping);
+    ok = check(output_is_legal(overlapping_output) &&
+                   output_equal(overlapping_output, invalid_output) &&
+                   std::memcmp(&g_state, &before_invalid, sizeof(g_state)) == 0,
+               "overlapping own units must fall back without state mutation") &&
+         ok;
+
+    reset_persistent_state(g_state);
+    GameInput extreme = blank_input();
+    extreme.round = VISION_LAST_ROUND;
+    extreme.my_units_gold[0] = std::numeric_limits<int>::max();
+    extreme.my_units_gold[1] = std::numeric_limits<int>::max();
+    extreme.gold_opp = std::numeric_limits<int>::max();
+    extreme.grid[8][9] = std::numeric_limits<int>::max();
+    extreme.grid[9][8] = -3;
+    extreme.num_visible_npcs = MAX_NPCS;
+    for (int index = 0; index < MAX_NPCS; ++index) {
+        extreme.visible_npcs[index].id =
+            std::numeric_limits<int>::max() - index;
+        extreme.visible_npcs[index].pos = Position{7, 8};
+    }
+    extreme.snapshot_valid = 1;
+    extreme.snapshot.window_begin = 0;
+    extreme.snapshot.window_end = VISION_LAST_ROUND;
+    for (int region = 0; region < REGION_COUNT; ++region) {
+        RegionStat& stat = extreme.snapshot.regions[region];
+        stat.id = region + 1;
+        stat.enter = std::numeric_limits<int>::max();
+        stat.leave = std::numeric_limits<int>::max();
+        stat.gold_generated = std::numeric_limits<int>::max();
+        stat.gold_collected = std::numeric_limits<int>::max();
+        stat.gold_remaining = std::numeric_limits<int>::max();
+        stat.occupants = std::numeric_limits<int>::max();
+    }
+    const GameOutput extreme_first = moveDecision(&extreme);
+    const GameOutput extreme_second = moveDecision(&extreme);
+    ok = check(output_is_legal(extreme_first) &&
+                   output_equal(extreme_first, extreme_second),
+               "extreme bounded API fields must remain legal and deterministic") &&
+         ok;
+    for (int region = 0; region < REGION_COUNT; ++region) {
+        ok = check(g_state.regions[region].enter == 40 &&
+                       g_state.regions[region].leave == 40 &&
+                       g_state.regions[region].generated == 500 &&
+                       g_state.regions[region].collected == 500 &&
+                       g_state.regions[region].remaining == 500 &&
+                       g_state.regions[region].occupants == 20,
+                   "extreme snapshot fields must saturate at documented bounds") &&
+             ok;
+    }
     return ok;
 }
 
@@ -1397,6 +1495,7 @@ int main() {
     ok = test_enemy_timing_and_competition() && ok;
     ok = test_old_enemy_memory_is_soft_and_decays() && ok;
     ok = test_legality_determinism_and_fallback() && ok;
+    ok = test_invalid_input_is_state_neutral_and_extremes_are_safe() && ok;
     ok = test_wall_memory_and_fog_timestamp() && ok;
     ok = test_path_does_not_explore_along_the_way() && ok;
     ok = test_unknown_path_penalty_is_role_symmetric() && ok;
