@@ -215,6 +215,117 @@ bool test_npc_trample() {
     return ok;
 }
 
+bool test_sparse_dynamic_log_consistency() {
+    GameInput input = blank_input();
+    input.my_units[0] = Position{8, 7};
+    input.my_units[1] = Position{0, 0};
+    input.grid[8][8] = 10;
+    input.grid[8][9] = -3;
+
+    const Model model = make_model(&input);
+    const int actions[S] = {3, 2, 3, 3, 2, 3};
+    Simulation simulation = make_simulation(model);
+    const SimulationStats stats = simulate(model, actions, 6, 0, simulation);
+
+    bool ok = true;
+    ok = check(stats.collected == 10,
+               "sparse logging must preserve repeated same-cell pickup") &&
+         ok;
+    ok = check(stats.bomb_loss == 1 && simulation.gold[0] == 9,
+               "sparse logging must preserve repeated bomb traversal") &&
+         ok;
+    ok = check(simulation.changed_count == 2 &&
+                   dynamic_tile_at(model, simulation, 8, 8) == 0 &&
+                   dynamic_tile_at(model, simulation, 8, 9) == 0,
+               "each modified dynamic cell must have one stable log entry") &&
+         ok;
+    return ok;
+}
+
+bool test_enemy_timing_and_competition() {
+    GameInput input = blank_input();
+    input.my_units[0] = Position{8, 8};
+    input.my_units[1] = Position{0, 0};
+    input.visible_enemies[0] = Position{8, 9};
+    input.grid[8][10] = 10;
+
+    const Model model = make_model(&input);
+    const int actions[S] = {3, 3, 4, 4, 4, 4};
+    Simulation hard = make_simulation(model);
+    const SimulationStats hard_stats =
+        simulate(model, actions, 6, 0, hard, OUR_TURN_FIRST);
+    Simulation soft = make_simulation(model);
+    const SimulationStats soft_stats =
+        simulate(model, actions, 6, 0, soft, OUR_TURN_SECOND);
+
+    bool ok = true;
+    ok = check(same_position(hard.positions[0], Position{8, 8}) &&
+                   hard_stats.moved_steps == 0,
+               "current enemy square must be hard occupied when we are first") &&
+         ok;
+    ok = check(same_position(soft.positions[0], Position{8, 10}) &&
+                   soft_stats.collected == 7,
+               "after the enemy acts, its original square must be enterable") &&
+         ok;
+    ok = check(model.enemy_reachable[8][10] > 0 &&
+                   soft_stats.enemy_competition_penalty > 0,
+               "enemy-reachable gold must carry bounded competition risk") &&
+         ok;
+
+    GameInput ranking = blank_input();
+    ranking.visible_enemies[0] = Position{8, 14};
+    ranking.grid[8][13] = 10;
+    ranking.grid[8][5] = 10;
+    const Model ranking_model = make_model(&ranking);
+    const int near_actions[S] = {3, 3, 3, 3, 3, 4};
+    const int far_actions[S] = {2, 2, 2, 4, 4, 4};
+    const Candidate near =
+        evaluate_candidate(ranking_model, near_actions, 6, 0);
+    const Candidate far = evaluate_candidate(ranking_model, far_actions, 6, 0);
+    ok = check(near.hard_final_gold == 7 && near.soft_final_gold < 7,
+               "soft enemy timing must reduce the approximate value of near gold") &&
+         ok;
+    ok = check(far.final_gold > near.final_gold &&
+                   !better_candidate(near, far),
+               "enemy-near gold must change approximate candidate ordering") &&
+         ok;
+    return ok;
+}
+
+bool test_old_enemy_memory_is_soft_and_decays() {
+    GameInput first = blank_input();
+    first.visible_enemies[0] = Position{8, 9};
+    moveDecision(&first);
+
+    GameInput next = fog_input();
+    next.round = 1;
+    moveDecision(&next);
+    const Model recent = make_model_with_memory(&next, &g_state);
+    const int actions[S] = {3, 4, 4, 4, 4, 4};
+    Simulation recent_simulation = make_simulation(recent);
+    const SimulationStats recent_stats =
+        simulate(recent, actions, 6, 0, recent_simulation);
+    const int recent_soft = recent.enemy_memory_soft[8][9];
+
+    GameInput old = fog_input();
+    old.round = 8;
+    moveDecision(&old);
+    const Model old_model = make_model_with_memory(&old, &g_state);
+
+    bool ok = true;
+    ok = check(!recent.enemy_block[8][9] && recent_simulation.positions[0].col == 9,
+               "old enemy memory must never hard-block its remembered square") &&
+         ok;
+    ok = check(recent_soft > old_model.enemy_memory_soft[8][9] &&
+                   recent_stats.enemy_path_penalty > 0,
+               "old enemy memory must remain only as a decaying soft prompt") &&
+         ok;
+    ok = check(!old_model.enemy_block[8][9],
+               "decayed enemy memory must remain non-blocking") &&
+         ok;
+    return ok;
+}
+
 bool test_legality_determinism_and_fallback() {
     GameInput input = blank_input();
     input.my_units[0] = Position{1, 1};
@@ -580,6 +691,9 @@ int main() {
     ok = test_planner_uses_order_and_split() && ok;
     ok = test_bomb_tradeoff() && ok;
     ok = test_npc_trample() && ok;
+    ok = test_sparse_dynamic_log_consistency() && ok;
+    ok = test_enemy_timing_and_competition() && ok;
+    ok = test_old_enemy_memory_is_soft_and_decays() && ok;
     ok = test_legality_determinism_and_fallback() && ok;
     ok = test_wall_memory_and_fog_timestamp() && ok;
     ok = test_path_does_not_explore_along_the_way() && ok;
