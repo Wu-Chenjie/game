@@ -1,9 +1,9 @@
-// player.cpp — GoldRush 2.0 确定性核心联合规划器
+// player.cpp — GoldRush 2.0 确定性有限候选联合规划器
 //
-// 每轮枚举完整的 5^6 个动作序列、7 个分割点和 2 种己方执行顺序。
-// 当前回合规则仍按可见信息精确模拟；跨回合静态/动态记忆、快照热度和
-// 探索评分在联合搜索的终态上提供确定性 tie-break。动态候选状态只记录
-// 本候选实际修改过的格子，敌方先后手用有界双场景混合处理。
+// 每个角色按 0..6 步生成固定宽度、端点多样化的路径束，再对互补步数的
+// 两条路径做联合复评。最终评分仍精确模拟当前可见规则；跨回合静态/动态
+// 记忆、快照热度和探索评分在终态上提供确定性 tie-break。动态候选状态
+// 只记录本候选实际修改过的格子，敌方先后手用有界双场景混合处理。
 //
 // 编译: make -> 生成 player.so
 #include <cstring>
@@ -13,7 +13,9 @@
 namespace {
 
 constexpr int ACTION_COUNT = 5;
-constexpr int ACTION_SPACE = 15625;  // 5^6
+constexpr int PATH_BEAM_WIDTH = 32;
+constexpr int PATH_EXPANSION_COUNT = PATH_BEAM_WIDTH * ACTION_COUNT;
+constexpr int PATH_DIVERSE_ENDPOINTS = PATH_BEAM_WIDTH / 2;
 constexpr int DR[5] = {-1, 1, 0, 0, 0};
 constexpr int DC[5] = {0, 0, -1, 1, 0};
 constexpr int TERRAIN_UNKNOWN = -5;
@@ -154,6 +156,22 @@ struct ScenarioEvaluation {
     long long total_loss;
     long long future_value;
     long long strategy_value;
+};
+
+struct PathOption {
+    int actions[S];
+};
+
+struct PathSet {
+    PathOption options[PATH_BEAM_WIDTH];
+    int count;
+};
+
+struct PathNode {
+    int actions[S];
+    Simulation simulation;
+    SimulationStats stats;
+    long long rank;
 };
 
 bool in_bounds(const int row, const int col) {
@@ -1170,6 +1188,18 @@ long long candidate_strategy_value(const Model& model,
     const int unknown_overlap =
         unknown_view_overlap(model, simulation.positions[0],
                              simulation.positions[1]);
+    const int first_unknown =
+        model.unknown_view_count[simulation.positions[0].row]
+                                [simulation.positions[0].col];
+    const int second_unknown =
+        model.unknown_view_count[simulation.positions[1].row]
+                                [simulation.positions[1].col];
+    // Preserve a minimum amount of view progress for both roles when the map
+    // still has safe fog.  Net gold and losses are compared before this score,
+    // so a single reachable high-value target may still justify k=0/6.
+    const int shared_exploration =
+        first_unknown < second_unknown ? first_unknown : second_unknown;
+    value += static_cast<long long>(shared_exploration) * (weight + 2);
     value -= static_cast<long long>(overlap) * (weight / 2 + 1);
     value -= static_cast<long long>(unknown_overlap) * (weight + 2);
     value -= stats.unknown_path_penalty * 3;
@@ -1256,7 +1286,10 @@ bool better_candidate(const Candidate& candidate, const Candidate& best) {
         return candidate.strategy_value > best.strategy_value;
     }
     if (candidate.moved_steps != best.moved_steps) {
-        return candidate.moved_steps < best.moved_steps;
+        // Only after every economic and strategic score is identical, prefer
+        // actions that actually moved.  This avoids lexicographic stay-heavy
+        // plans without forcing movement through a hazard.
+        return candidate.moved_steps > best.moved_steps;
     }
     if (candidate.k != best.k) {
         const int candidate_distance = candidate.k > 3 ? candidate.k - 3
@@ -1306,6 +1339,165 @@ Candidate evaluate_candidate(const Model& model, const int actions[S],
     return candidate;
 }
 
+long long reachable_gold_potential(const Model& model,
+                                   const Simulation& simulation,
+                                   const int actor, const int remaining_steps) {
+    if (remaining_steps <= 0) {
+        return 0;
+    }
+    const Position origin = simulation.positions[actor];
+    long long value = 0;
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            const int distance = absolute_difference(origin.row, row) +
+                                 absolute_difference(origin.col, col);
+            if (distance <= 0 || distance > remaining_steps ||
+                model.terrain[row][col] == TERRAIN_WALL) {
+                continue;
+            }
+            const int amount =
+                dynamic_tile_at(model, simulation, row, col);
+            if (amount > 0) {
+                value += pickup_amount(amount) * 10000 / (distance + 1);
+            }
+        }
+    }
+    return value;
+}
+
+long long path_node_rank(const Model& model, const PathNode& node,
+                         const int actor, const int depth) {
+    const Position endpoint = node.simulation.positions[actor];
+    const long long net_delta =
+        node.simulation.gold[actor] - model.starting_gold[actor];
+    long long value = net_delta * 1000000;
+    value += node.stats.collected * 5000;
+    value += remaining_gold_value(model, node.simulation, actor,
+                                  OUR_TURN_SECOND) * 80;
+    value += reachable_gold_potential(model, node.simulation, actor,
+                                      S - depth);
+
+    if (actor == model.miner_actor) {
+        value += miner_endpoint_value(model, endpoint) * 30;
+        value += explorer_endpoint_value(model, endpoint) * 4;
+    } else {
+        value += explorer_endpoint_value(model, endpoint) * 30;
+        value += miner_endpoint_value(model, endpoint) * 4;
+    }
+
+    value -= node.stats.bomb_loss * 1000000;
+    value -= node.stats.trample_loss * 1000000;
+    value -= node.stats.enemy_competition_penalty * 200000;
+    value -= node.stats.unknown_path_penalty * 100;
+    value -= node.stats.stale_hazard_penalty * 200;
+    value -= node.stats.enemy_path_penalty * 160;
+    value -= node.stats.enemy_endpoint_penalty * 80;
+    value += node.stats.moved_steps;
+    return value;
+}
+
+bool path_node_better(const PathNode& lhs, const PathNode& rhs) {
+    if (lhs.rank != rhs.rank) {
+        return lhs.rank > rhs.rank;
+    }
+    if (lhs.stats.moved_steps != rhs.stats.moved_steps) {
+        return lhs.stats.moved_steps > rhs.stats.moved_steps;
+    }
+    return lexicographically_less(lhs.actions, rhs.actions);
+}
+
+int best_unselected_path(const PathNode candidates[PATH_EXPANSION_COUNT],
+                         const int candidate_count,
+                         const bool selected[PATH_EXPANSION_COUNT],
+                         const bool endpoint_used[GRID_SIZE][GRID_SIZE],
+                         const bool require_new_endpoint,
+                         const int actor) {
+    int best = -1;
+    for (int index = 0; index < candidate_count; ++index) {
+        if (selected[index]) {
+            continue;
+        }
+        const Position endpoint = candidates[index].simulation.positions[actor];
+        if (require_new_endpoint && endpoint_used[endpoint.row][endpoint.col]) {
+            continue;
+        }
+        if (best < 0 || path_node_better(candidates[index], candidates[best])) {
+            best = index;
+        }
+    }
+    return best;
+}
+
+void save_path_set(const PathNode nodes[PATH_BEAM_WIDTH], const int count,
+                   PathSet& output) {
+    output.count = count;
+    for (int index = 0; index < count; ++index) {
+        std::memcpy(output.options[index].actions, nodes[index].actions,
+                    sizeof(output.options[index].actions));
+    }
+}
+
+void generate_actor_paths(const Model& model, const int actor,
+                          PathSet output[S + 1]) {
+    PathNode beam[PATH_BEAM_WIDTH]{};
+    int beam_count = 1;
+    for (int index = 0; index < S; ++index) {
+        beam[0].actions[index] = 4;
+    }
+    beam[0].simulation = make_simulation(model);
+    // Candidate generation intentionally ignores the teammate's current
+    // occupancy.  The exact joint evaluation below restores both actors and
+    // checks execution order/collisions, so paths that become legal after the
+    // teammate moves are not pruned prematurely.
+    beam[0].simulation.positions[1 - actor] = Position{-1, -1};
+    beam[0].rank = path_node_rank(model, beam[0], actor, 0);
+    save_path_set(beam, beam_count, output[0]);
+
+    for (int depth = 1; depth <= S; ++depth) {
+        PathNode expanded[PATH_EXPANSION_COUNT]{};
+        int expanded_count = 0;
+        for (int index = 0; index < beam_count; ++index) {
+            for (int action = 0; action < ACTION_COUNT; ++action) {
+                PathNode& node = expanded[expanded_count++];
+                node = beam[index];
+                node.actions[depth - 1] = action;
+                execute_step(model, node.simulation, actor, action, depth - 1,
+                             node.stats, OUR_TURN_SECOND);
+                node.rank = path_node_rank(model, node, actor, depth);
+            }
+        }
+
+        PathNode next[PATH_BEAM_WIDTH]{};
+        bool selected[PATH_EXPANSION_COUNT]{};
+        bool endpoint_used[GRID_SIZE][GRID_SIZE]{};
+        int next_count = 0;
+        while (next_count < PATH_DIVERSE_ENDPOINTS &&
+               next_count < expanded_count) {
+            const int best = best_unselected_path(
+                expanded, expanded_count, selected, endpoint_used, true, actor);
+            if (best < 0) {
+                break;
+            }
+            selected[best] = true;
+            const Position endpoint = expanded[best].simulation.positions[actor];
+            endpoint_used[endpoint.row][endpoint.col] = true;
+            next[next_count++] = expanded[best];
+        }
+        while (next_count < PATH_BEAM_WIDTH && next_count < expanded_count) {
+            const int best = best_unselected_path(
+                expanded, expanded_count, selected, endpoint_used, false, actor);
+            if (best < 0) {
+                break;
+            }
+            selected[best] = true;
+            next[next_count++] = expanded[best];
+        }
+        std::memcpy(beam, next, sizeof(next));
+        beam_count = next_count;
+        save_path_set(beam, beam_count, output[depth]);
+    }
+}
+
 GameOutput fallback_output() {
     GameOutput output{};
     for (int index = 0; index < S; ++index) {
@@ -1328,26 +1520,39 @@ GameOutput plan(const GameInput* input) {
         return fallback_output();
     }
 
+    PathSet paths[2][S + 1]{};
+    generate_actor_paths(model, 0, paths[0]);
+    generate_actor_paths(model, 1, paths[1]);
+
     Candidate best{};
     bool found = false;
-    for (int code = 0; code < ACTION_SPACE; ++code) {
-        int actions[S]{};
-        int value = code;
-        for (int index = 0; index < S; ++index) {
-            actions[index] = value % ACTION_COUNT;
-            value /= ACTION_COUNT;
-        }
+    for (int k = 0; k <= S; ++k) {
+        const PathSet& first_paths = paths[0][k];
+        const PathSet& second_paths = paths[1][S - k];
+        for (int first_index = 0; first_index < first_paths.count;
+             ++first_index) {
+            for (int second_index = 0; second_index < second_paths.count;
+                 ++second_index) {
+                int actions[S]{};
+                for (int index = 0; index < k; ++index) {
+                    actions[index] =
+                        first_paths.options[first_index].actions[index];
+                }
+                for (int index = k; index < S; ++index) {
+                    actions[index] = second_paths.options[second_index]
+                                         .actions[index - k];
+                }
 
-        for (int k = 0; k <= S; ++k) {
-            // With one actor receiving all six actions, the other actor is
-            // idle; swapping the execution order is a strict duplicate.
-            const int order_count = (k == 0 || k == S) ? 1 : 2;
-            for (int order = 0; order < order_count; ++order) {
-                const Candidate candidate =
-                    evaluate_candidate(model, actions, k, order);
-                if (!found || better_candidate(candidate, best)) {
-                    best = candidate;
-                    found = true;
+                // With one actor receiving all six actions, the other actor
+                // is idle; swapping execution order is a strict duplicate.
+                const int order_count = (k == 0 || k == S) ? 1 : 2;
+                for (int order = 0; order < order_count; ++order) {
+                    const Candidate candidate =
+                        evaluate_candidate(model, actions, k, order);
+                    if (!found || better_candidate(candidate, best)) {
+                        best = candidate;
+                        found = true;
+                    }
                 }
             }
         }
