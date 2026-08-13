@@ -32,6 +32,8 @@ constexpr int REGION_LEFT = 2;
 constexpr int REGION_BOTTOM = 3;
 constexpr int REGION_RIGHT = 4;
 constexpr int MAX_HEAT = 4000;
+constexpr int REGION_REFERENCE_AREA = 52;
+constexpr int MAX_COMPETING_OCCUPANTS = 8;
 
 enum EnemyTiming {
     OUR_TURN_FIRST = 0,   // 当前敌格仍被敌方占用，进入即硬碰撞。
@@ -320,7 +322,11 @@ int stale_confidence(const int age) {
     return confidence < 4 ? 4 : confidence;
 }
 
-int snapshot_heat(const RegionStat& stat) {
+int region_area(const int region) {
+    return region == REGION_CENTER ? 9 * 9 : 13 * 4;
+}
+
+int snapshot_heat(const RegionStat& stat, const int region) {
     const long long generated =
         clamp_long_long(static_cast<long long>(stat.gold_generated), 0, 500);
     const long long collected =
@@ -329,8 +335,21 @@ int snapshot_heat(const RegionStat& stat) {
         clamp_long_long(static_cast<long long>(stat.gold_remaining), 0, 500);
     const long long occupants =
         clamp_long_long(static_cast<long long>(stat.occupants), 0, 20);
-    const long long value = remaining * 8 + generated * 2 - collected * 2 -
-                            occupants * 60;
+    // Generated and collected together measure proven turnover; remaining
+    // measures the opportunity that has not yet been consumed.  Normalize to
+    // the common 13x4 peripheral area so the 9x9 center does not win merely by
+    // containing more cells.  Competition is deliberately bounded: crowded
+    // regions are discounted, but a productive region never becomes bad just
+    // because the snapshot already saw many actors there.
+    const long long throughput_and_opportunity =
+        generated * 3 + collected * 2 + remaining * 5;
+    const int area = region_area(region);
+    const long long normalized =
+        throughput_and_opportunity * REGION_REFERENCE_AREA / area;
+    const long long competing =
+        occupants < MAX_COMPETING_OCCUPANTS ? occupants
+                                            : MAX_COMPETING_OCCUPANTS;
+    const long long value = normalized - competing * 40;
     return clamp_int(static_cast<int>(value), -MAX_HEAT, MAX_HEAT);
 }
 
@@ -397,7 +416,7 @@ void observe_snapshot(const GameInput& input, PersistentState& state,
         memory.collected = clamp_int(stat.gold_collected, 0, 500);
         memory.remaining = clamp_int(stat.gold_remaining, 0, 500);
         memory.occupants = clamp_int(stat.occupants, 0, 20);
-        memory.heat = snapshot_heat(stat);
+        memory.heat = snapshot_heat(stat, region_index);
     }
     state.last_snapshot_begin = input.snapshot.window_begin;
     state.last_snapshot_end = input.snapshot.window_end;
@@ -1155,7 +1174,8 @@ long long miner_endpoint_value(const Model& model, const Position& position) {
         20 - (central_distance > 20 ? 20 : central_distance);
     return static_cast<long long>(central_closeness) * 12 +
            model.stale_gold_hint[position.row][position.col] * 5 -
-           model.hazard_hint[position.row][position.col] * 3;
+           model.hazard_hint[position.row][position.col] * 3 +
+           region_guidance(model, position) / 2;
 }
 
 long long explorer_endpoint_value(const Model& model,
