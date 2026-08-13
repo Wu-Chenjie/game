@@ -888,7 +888,9 @@ void execute_actor(const Model& model, Simulation& simulation, const int actor,
     const int begin = actor == 0 ? 0 : k;
     const int end = actor == 0 ? k : S;
     for (int index = begin; index < end; ++index) {
-        execute_step(model, simulation, actor, actions[index], index, stats);
+        const int local_index = index - begin;
+        execute_step(model, simulation, actor, actions[index], local_index,
+                     stats);
     }
 }
 

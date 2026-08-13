@@ -305,6 +305,48 @@ bool test_path_does_not_explore_along_the_way() {
     return ok;
 }
 
+bool test_unknown_path_penalty_is_role_symmetric() {
+    GameInput left_to_right = fog_input();
+    left_to_right.my_units[0] = Position{8, 5};
+    left_to_right.my_units[1] = Position{8, 11};
+    reveal_view(left_to_right, left_to_right.my_units[0]);
+    reveal_view(left_to_right, left_to_right.my_units[1]);
+    const Model left_model = make_model(&left_to_right);
+    const int left_actions[S] = {2, 2, 2, 3, 3, 3};
+    Simulation left_simulation = make_simulation(left_model);
+    const SimulationStats left_stats =
+        simulate(left_model, left_actions, 3, 0, left_simulation);
+    Simulation left_order_simulation = make_simulation(left_model);
+    const SimulationStats left_order_stats =
+        simulate(left_model, left_actions, 3, 1, left_order_simulation);
+
+    GameInput right_to_left = fog_input();
+    right_to_left.my_units[0] = Position{8, 11};
+    right_to_left.my_units[1] = Position{8, 5};
+    reveal_view(right_to_left, right_to_left.my_units[0]);
+    reveal_view(right_to_left, right_to_left.my_units[1]);
+    const Model right_model = make_model(&right_to_left);
+    const int right_actions[S] = {3, 3, 3, 2, 2, 2};
+    Simulation right_simulation = make_simulation(right_model);
+    const SimulationStats right_stats =
+        simulate(right_model, right_actions, 3, 0, right_simulation);
+
+    bool ok = true;
+    ok = check(left_stats.unknown_path_penalty == 32 &&
+                   right_stats.unknown_path_penalty == 32,
+               "each role must charge the same local early-step risk") &&
+         ok;
+    ok = check(left_stats.unknown_path_penalty ==
+                   right_stats.unknown_path_penalty,
+               "swapping role numbers and mirrored segments must preserve risk") &&
+         ok;
+    ok = check(left_stats.unknown_path_penalty ==
+                   left_order_stats.unknown_path_penalty,
+               "execution order must not change local path-risk weighting") &&
+         ok;
+    return ok;
+}
+
 bool test_dynamic_memory_is_discounted_and_reset() {
     GameInput first = blank_input();
     first.grid[8][9] = 10;
@@ -541,6 +583,7 @@ int main() {
     ok = test_legality_determinism_and_fallback() && ok;
     ok = test_wall_memory_and_fog_timestamp() && ok;
     ok = test_path_does_not_explore_along_the_way() && ok;
+    ok = test_unknown_path_penalty_is_role_symmetric() && ok;
     ok = test_dynamic_memory_is_discounted_and_reset() && ok;
     ok = test_exploration_targets_deduplicate_views() && ok;
     ok = test_snapshot_direction_and_region_boundaries() && ok;
