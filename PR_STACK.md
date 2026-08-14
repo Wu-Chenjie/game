@@ -449,6 +449,45 @@ PR-03 已形成可审查、可回滚的远端 Draft PR；后续实战优化继�
 - 主线程确认最终候选后已向开放的模拟赛 stage 5 提交 Linux ELF，接口返回成功；
   提交后平台尚未生成模拟赛对局，因此当前没有模拟赛 game ID 或胜率可报告。
 
+## PR-11 `stack/11-latency-evidence`
+
+基础：PR-10 最终验收提交 `b2610302efd0009ec1ce6f63cf57b391432b8dbb`。
+
+Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr11-latency-evidence`。
+
+分支：`codex/pr-11-latency-evidence`。
+
+文件所有权仅限 `tests/benchmark_player.cpp`、`Makefile`、`BENCHMARK.md` 和
+`PR_STACK.md`；不修改 `player.cpp`、`game_api.h`、其他测试或策略文件，不基于
+也不混入 PR-09 实验。
+
+边界：把原 128 样本粗基准升级为带显式 warmup/cold-start 的 P50/P90/P95/P99/max
+分布，按 kind 与早/中/晚代表回合分桶；在 benchmark translation unit 中只读地
+测量输入观察、模型构建、双角色路径束、联合候选复评和视野后处理；输出稳定
+checksum 和一行机器可读摘要。PR-11 不做性能/策略优化，不提交平台，不创建或
+合并远端 PR。
+
+主线程新发现：最终 27 局、13,500 回合日志中，己方整局 P90 约 1.12--1.37 ms，
+对手约 0.00019--0.0239 ms；己方为 `0/13,500` 先手。先后手与 P90 低值存在强
+关联，但日志以纳秒计时且混有地图、对手、输入和调度差异，当前只记录关联，
+待平台控制变量 A/B 验证，不夸大为因果结论。
+
+### PR-11 Luna 结果（待主线程审核）
+
+- `make clean && make && make test`、`make benchmark`、重复 benchmark、`git diff --check`
+  均应独立复跑；最终必须 `make clean`。
+- 基准默认每早/中/晚桶 384 个稳态样本、64 个 warmup，总计 1,152 个测量样本，
+  每种 kind 128 个；每个桶的 cold-start 单独报告。早/中/晚代表回合为 32/220/460。
+- 一次原始 macOS release 记录的总分布为：平均 722,511 ns、P50 753,833 ns、
+  P90 820,000 ns、P95 839,791 ns、P99 901,792 ns、max 1,483,500 ns；
+  checksum `16988285497767996352`，`illegal_outputs=0`，`hot_mismatches=0`。
+- 立即重复运行 checksum 不变；总平均 722,511/723,379 ns、P90 820,000/822,083 ns、
+  P99 901,792/941,417 ns，作为本机调度噪声证据。热点早期桶 P90 约为观察 417 ns、
+  模型 194,125 ns、路径束 213,667 ns、联合复评 408,167 ns、视野后处理 42 ns；
+  该分解用于定位关联，不构成严格因果分解。
+- PR-12 行为等价门槛：相同输入族/平台下 P90 至少降低 35%；若仍未跨过对手阈值，
+  PR-13 才做有界策略简化。PR-11 不改变输出。
+
 ## 全栈串行与回滚协议
 
 - PR-06 至 PR-10 都修改 `player.cpp`，因此严格串行；当前层实战门禁完成后才创建
