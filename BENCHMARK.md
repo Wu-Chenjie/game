@@ -579,3 +579,54 @@ run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
 ```
 
 三次均满足 P50<=350 ns、P90<=900 ns、P99<=1500 ns，且没有非法输出或热回放不一致。
+
+## PR-15 主线程验收、服务器与平台证据
+
+主线程在真实 worktree 完成 branch、HEAD、merge-base、完整 diff、越界文件和 clean 状态
+复核，`git diff --check` 通过。默认 `make final-check`、Fast `make fast-final-check`、
+Turbo `make turbo-final-check` 均通过；Turbo 20,000 条合法 vp=0 等价测试为：
+
+```text
+TURBO_WINDOW_EQUIV inputs=20000 passes=2 checksum=15345505160056744096
+```
+
+主线程本地同一 `384/64` Turbo benchmark 三次原始结果：
+
+```text
+run1 SUMMARY avg_ns=169 p50_ns=166 p90_ns=250 p95_ns=292 p99_ns=375 max_ns=2333
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY avg_ns=157 p50_ns=166 p90_ns=250 p95_ns=292 p99_ns=334 max_ns=417
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY avg_ns=160 p50_ns=125 p90_ns=250 p95_ns=292 p99_ns=334 max_ns=459
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+官方服务器 GCC 14.3.1 三次 Turbo benchmark：
+
+```text
+run1 SUMMARY avg_ns=208 p50_ns=160 p90_ns=380 p95_ns=420 p99_ns=530 max_ns=700
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY avg_ns=205 p50_ns=160 p90_ns=370 p95_ns=420 p99_ns=500 max_ns=680
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY avg_ns=220 p50_ns=160 p90_ns=380 p95_ns=440 p99_ns=530 max_ns=13801
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+Linux x86-64 ELF 为 15,928 bytes，仅导出 `moveDecision`，SHA-256 为
+`e22d3438c0b8b51e026f7e292c2f89880e6244384932f108c88c5fb85332de96`。
+
+固定矩阵为 game `299246-299254`、`299256-299264`，`299255` 不属于本栈。PR15 胜负
+为 `9/18`；地图 1/2/3 均为 `3/6`，对手分解为 player270 `3/3`、player7 `3/3`、
+player123 `3/3`、player224 `0/3`、player151 `0/3`、player300 `0/3`。
+
+9,000 回合聚合：我方 P50/P90=`990/1340 ns`，对手 P50/P90=`950/7670 ns`；我方
+cost 更低 `4243` 轮、实际先手 `4286` 轮，cost/order 一致 `8957/9000`。逐局证据中，
+慢于我方的三组为 `9/9`，快于我方的三组为 `0/9`，支持逐回合 cost 决定顺序；整局 P90
+只能作为代理指标。
+
+PR14 对照为 `10/18`。由于 PR15 在合法 vp=0 输入上与 PR14 逐输入严格等价，本批
+`9/18` 不能单独判定策略质量退化。PR15 平台约为 `0.88--1.14 us` P50、`1.16--1.44 us`
+P90，虽较 PR14 略低，仍抢不过 player224/151 以及多数 player300 回合，说明平台存在
+benchmark 未反映的固定/调用开销；真实地图随机性和局间样本仍是残余风险。
+
+PR15 已完成主线程审核但尚未发布；默认宏仍关闭，尚未决定默认启用。

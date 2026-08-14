@@ -741,7 +741,7 @@ PR14 实战验收，作为下一依赖栈的候选基础；但样本仅 18 局�
 长期胜率，当前仍默认关闭。主要残余风险是无长期地图记忆、零视野购买、绕墙能力较弱，
 以及无法反超约 `0.18--0.28 us` 的极快对手。
 
-## PR-15 `codex/pr-15-visible-window-scan`（待主线程审核）
+## PR-15 `codex/pr-15-visible-window-scan`（主线程审核通过，待发布）
 
 基础：PR-14 Turbo 主线程合入提交
 `7d60e244e7a682cc7cb3f7afcf39c8ade88fd926`。
@@ -797,5 +797,62 @@ run3 SUMMARY samples=1152 avg_ns=200 p50_ns=167 p90_ns=333 p95_ns=375 p99_ns=459
 run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
 ```
 
-上述是 Luna worktree 的本地证据；官方服务器产物、平台回放和是否进入下一栈由主线程
-独立审核，不能由本地 benchmark 推导胜率或先手比例。
+### 主线程独立验收与平台结果
+
+主线程在真实 worktree 复核 branch、HEAD、merge-base、完整 diff、越界文件和 clean 状态；
+`git diff --check` 通过。默认 `make final-check`、Fast `make fast-final-check`、Turbo
+`make turbo-final-check` 均通过；Turbo 20,000 条合法 vp=0 等价测试为：
+
+```text
+TURBO_WINDOW_EQUIV inputs=20000 passes=2 checksum=15345505160056744096
+```
+
+主线程本地同一 `384/64` Turbo benchmark 三次原始结果为：
+
+```text
+run1 SUMMARY avg_ns=169 p50_ns=166 p90_ns=250 p95_ns=292 p99_ns=375 max_ns=2333
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY avg_ns=157 p50_ns=166 p90_ns=250 p95_ns=292 p99_ns=334 max_ns=417
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY avg_ns=160 p50_ns=125 p90_ns=250 p95_ns=292 p99_ns=334 max_ns=459
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+官方服务器 GCC 14.3.1 三次 Turbo 结果为：
+
+```text
+run1 SUMMARY avg_ns=208 p50_ns=160 p90_ns=380 p95_ns=420 p99_ns=530 max_ns=700
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY avg_ns=205 p50_ns=160 p90_ns=370 p95_ns=420 p99_ns=500 max_ns=680
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY avg_ns=220 p50_ns=160 p90_ns=380 p95_ns=440 p99_ns=530 max_ns=13801
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+Linux x86-64 ELF 为 15,928 bytes，仅导出 `moveDecision`，SHA-256 为
+`e22d3438c0b8b51e026f7e292c2f89880e6244384932f108c88c5fb85332de96`。
+
+固定矩阵使用 game `299246-299254`、`299256-299264`；`299255` 不属于本栈。PR15
+胜负为 `9/18`，地图 1/2/3 分别为 `3/6、3/6、3/6`，按对手为：
+
+```text
+player270: 3/3
+player7:   3/3
+player123: 3/3
+player224: 0/3
+player151: 0/3
+player300: 0/3
+```
+
+9,000 回合聚合：我方 P50/P90 为 `990/1340 ns`，对手为 `950/7670 ns`；我方 cost
+更低 `4243` 轮、实际先手 `4286` 轮，cost/order 一致 `8957/9000`。逐局证据中，
+慢于我方的三组为 `9/9`，快于我方的三组为 `0/9`，支持逐回合 cost 决定先后手；整局
+P90 仅作为代理指标。
+
+PR14 对照为 `10/18`，但 PR15 在合法 vp=0 输入上已通过逐输入严格等价验证，因此
+本批 `9/18` 不能判定策略质量退化。平台上 PR15 我方约为 `0.88--1.14 us` P50、
+`1.16--1.44 us` P90，虽略快于 PR14，仍抢不过 player224/151 以及多数 player300
+回合，说明平台存在 benchmark 未反映的固定/调用开销。真实地图随机性与局间样本仍是
+残余风险。
+
+本栈默认宏仍关闭，尚未决定默认启用；PR15 已完成主线程审核但尚未发布。
