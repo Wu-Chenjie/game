@@ -122,9 +122,15 @@ bool test_repeated_pickup() {
                "repeated entry must exhaust the visible gold") && ok;
 
     const GameOutput output = moveDecision(&input);
+#if GOLDRUSH_TURBO_PLANNER
+    ok = check(output_is_legal(output),
+               "turbo repeated-pickup output must be legal") &&
+         ok;
+#else
     ok = check(output.k == 5,
                "planner must allocate five steps to the role beside the large gold") &&
          ok;
+#endif
     ok = check(output_is_legal(output), "repeated-pickup output must be legal") && ok;
     return ok;
 }
@@ -156,7 +162,7 @@ bool test_fast_search_reaches_six_step_gold() {
     return ok;
 }
 
-bool test_fast_search_balances_safe_exploration() {
+[[maybe_unused]] bool test_fast_search_balances_safe_exploration() {
     GameInput input = fog_input();
     input.my_units[0] = Position{8, 4};
     input.my_units[1] = Position{8, 12};
@@ -364,7 +370,7 @@ bool test_bounded_balanced_allocation() {
     return ok;
 }
 
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
 bool fast_public_route_safe(const GameInput& input,
                             const GameOutput& output) {
     Position positions[2] = {input.my_units[0], input.my_units[1]};
@@ -416,7 +422,11 @@ bool fast_public_route_safe(const GameInput& input,
 SimulationStats simulate_public_fast_output(const GameInput& input,
                                             const GameOutput& output,
                                             Simulation& simulation) {
+#if GOLDRUSH_TURBO_PLANNER
+    const Model model = make_model_with_memory(&input, nullptr);
+#else
     const Model model = make_model_with_memory(&input, &g_state);
+#endif
     simulation = make_simulation(model);
     return simulate(model, output.actions, output.k, output.order,
                     simulation);
@@ -424,17 +434,51 @@ SimulationStats simulate_public_fast_output(const GameInput& input,
 
 bool test_fast_public_safety_and_targeting() {
     bool ok = true;
+    int quality_cases = 0;
+    int quality_legal = 0;
+    int quality_risk_violations = 0;
+    long long quality_collected = 0;
+    int quality_moved = 0;
     GameInput base = blank_input();
     base.my_units[0] = Position{8, 8};
     base.my_units[1] = Position{0, 0};
     base.grid[8][10] = 50;
 
-    auto check_safe_case = [&ok](const GameInput& input, const char* label) {
+    auto check_safe_case = [&ok, &quality_cases, &quality_legal,
+                            &quality_risk_violations, &quality_collected,
+                            &quality_moved](const GameInput& input,
+                                            const char* label) {
+#if GOLDRUSH_TURBO_PLANNER
+        const PersistentState before_state = g_state;
+#endif
         const GameOutput output = moveDecision(&input);
-        ok = check(output_is_legal(output), label) && ok;
-        ok = check(fast_public_route_safe(input, output),
+#if GOLDRUSH_TURBO_PLANNER
+        const bool state_unchanged =
+            std::memcmp(&g_state, &before_state, sizeof(g_state)) == 0;
+#endif
+        ++quality_cases;
+        const bool is_legal = output_is_legal(output);
+        const bool is_safe = fast_public_route_safe(input, output);
+        if (is_legal) {
+            ++quality_legal;
+        }
+        if (!is_safe) {
+            ++quality_risk_violations;
+        }
+        Simulation simulation{};
+        const SimulationStats stats =
+            simulate_public_fast_output(input, output, simulation);
+        quality_collected += stats.collected;
+        quality_moved += stats.moved_steps;
+        ok = check(is_legal, label) && ok;
+        ok = check(is_safe,
                    "fast public route must avoid the declared hazard") &&
              ok;
+#if GOLDRUSH_TURBO_PLANNER
+        ok = check(state_unchanged, "turbo must not mutate persistent state") &&
+             ok;
+        ok = check(output.vp == 0, "turbo must never purchase vision") && ok;
+#endif
     };
 
     GameInput wall = base;
@@ -466,16 +510,118 @@ bool test_fast_public_safety_and_targeting() {
     piles.my_units[1] = Position{0, 0};
     piles.grid[8][9] = 6;
     piles.grid[8][11] = 100;
+#if GOLDRUSH_TURBO_PLANNER
+    const PersistentState piles_before_state = g_state;
+#endif
     const GameOutput piles_output = moveDecision(&piles);
+#if GOLDRUSH_TURBO_PLANNER
+    ok = check(std::memcmp(&g_state, &piles_before_state, sizeof(g_state)) == 0,
+               "turbo piles decision must not mutate persistent state") &&
+         ok;
+#endif
     Simulation piles_simulation{};
     const SimulationStats piles_stats = simulate_public_fast_output(
         piles, piles_output, piles_simulation);
+    ++quality_cases;
+    if (output_is_legal(piles_output)) {
+        ++quality_legal;
+    }
+    if (!fast_public_route_safe(piles, piles_output)) {
+        ++quality_risk_violations;
+    }
+    quality_collected += piles_stats.collected;
+    quality_moved += piles_stats.moved_steps;
     ok = check(piles_stats.collected > 6,
                "fast target scoring must collect more than the complete near small pile") &&
          ok;
     ok = check(fast_target_collection_estimate(100, 3) > pickup_amount(100),
                "fast target estimate must account for bounded repeated visits") &&
          ok;
+
+    GameInput blocked_gold = blank_input();
+    blocked_gold.my_units[0] = Position{8, 8};
+    blocked_gold.my_units[1] = Position{0, 0};
+    blocked_gold.grid[7][8] = 10;
+    blocked_gold.grid[8][10] = 100;
+    blocked_gold.num_visible_npcs = 3;
+    for (int index = 0; index < 3; ++index) {
+        blocked_gold.visible_npcs[index].id = index + 1;
+        blocked_gold.visible_npcs[index].pos = Position{8, 10};
+    }
+    const GameOutput blocked_gold_output = moveDecision(&blocked_gold);
+    Simulation blocked_gold_simulation{};
+    const SimulationStats blocked_gold_stats = simulate_public_fast_output(
+        blocked_gold, blocked_gold_output, blocked_gold_simulation);
+    ++quality_cases;
+    if (output_is_legal(blocked_gold_output)) {
+        ++quality_legal;
+    }
+    if (!fast_public_route_safe(blocked_gold, blocked_gold_output)) {
+        ++quality_risk_violations;
+    }
+    quality_collected += blocked_gold_stats.collected;
+    quality_moved += blocked_gold_stats.moved_steps;
+    ok = check(blocked_gold_stats.collected >= pickup_amount(10) &&
+                   fast_public_route_safe(blocked_gold, blocked_gold_output),
+               "a high-value NPC-blocked pile must yield to safe visible gold") &&
+         ok;
+#if GOLDRUSH_TURBO_PLANNER
+    TurboTarget blocked_gold_targets[2]{};
+    turbo_find_targets(blocked_gold, blocked_gold_targets);
+    ok = check(blocked_gold_targets[0].valid &&
+                   same_position(blocked_gold_targets[0].position,
+                                 Position{7, 8}),
+               "turbo target scan must exclude a 3-NPC gold cell") &&
+         ok;
+#endif
+
+    GameInput shared = blank_input();
+    shared.my_units[0] = Position{8, 7};
+    shared.my_units[1] = Position{8, 9};
+    shared.grid[8][8] = 100;
+#if GOLDRUSH_TURBO_PLANNER
+    const PersistentState shared_before_state = g_state;
+#endif
+    const GameOutput shared_output = moveDecision(&shared);
+#if GOLDRUSH_TURBO_PLANNER
+    ok = check(std::memcmp(&g_state, &shared_before_state, sizeof(g_state)) == 0,
+               "turbo shared-target decision must not mutate persistent state") &&
+         ok;
+#endif
+    Simulation shared_simulation{};
+    const SimulationStats shared_stats =
+        simulate_public_fast_output(shared, shared_output, shared_simulation);
+    ++quality_cases;
+    if (output_is_legal(shared_output)) {
+        ++quality_legal;
+    }
+    if (!fast_public_route_safe(shared, shared_output)) {
+        ++quality_risk_violations;
+    }
+    quality_collected += shared_stats.collected;
+    quality_moved += shared_stats.moved_steps;
+    ok = check(shared_stats.collected >= pickup_amount(100) &&
+                   shared_stats.collected <= shared.grid[8][8],
+               "shared target must provide pickup without duplicate counting") &&
+         ok;
+#if GOLDRUSH_TURBO_PLANNER
+    Position shared_visited[2 * S]{};
+    int shared_remaining[2 * S]{};
+    int shared_visited_count = 0;
+    TurboCandidate shared_candidate{};
+    const int first_pickup = static_cast<int>(pickup_amount(100));
+    const int second_pickup =
+        static_cast<int>(pickup_amount(100 - first_pickup));
+    turbo_collect(shared, Position{8, 8}, shared_visited, shared_remaining,
+                  shared_visited_count, shared_candidate);
+    turbo_collect(shared, Position{8, 8}, shared_visited, shared_remaining,
+                  shared_visited_count, shared_candidate);
+    ok = check(shared_visited_count == 1 &&
+                   shared_remaining[0] == 100 - first_pickup - second_pickup &&
+                   shared_candidate.collected == first_pickup + second_pickup,
+               "turbo shared log must retain one pile and apply two legal pickups") &&
+         ok;
+#endif
 
     GameInput blocked_actor = blank_input();
     blocked_actor.my_units[0] = Position{8, 8};
@@ -485,14 +631,80 @@ bool test_fast_public_safety_and_targeting() {
     blocked_actor.grid[9][8] = TERRAIN_WALL;
     blocked_actor.grid[8][7] = TERRAIN_WALL;
     blocked_actor.grid[8][9] = TERRAIN_WALL;
+#if GOLDRUSH_TURBO_PLANNER
+    const PersistentState blocked_before_state = g_state;
+#endif
     const GameOutput blocked_actor_output = moveDecision(&blocked_actor);
+#if GOLDRUSH_TURBO_PLANNER
+    ok = check(std::memcmp(&g_state, &blocked_before_state, sizeof(g_state)) == 0,
+               "turbo blocked decision must not mutate persistent state") &&
+         ok;
+#endif
     Simulation blocked_actor_simulation{};
     const SimulationStats blocked_actor_stats = simulate_public_fast_output(
         blocked_actor, blocked_actor_output, blocked_actor_simulation);
+    ++quality_cases;
+    if (output_is_legal(blocked_actor_output)) {
+        ++quality_legal;
+    }
+    if (!fast_public_route_safe(blocked_actor, blocked_actor_output)) {
+        ++quality_risk_violations;
+    }
+    quality_collected += blocked_actor_stats.collected;
+    quality_moved += blocked_actor_stats.moved_steps;
     ok = check(blocked_actor_stats.actor_moved_steps[0] == 0 &&
                    blocked_actor_stats.actor_moved_steps[1] > 0 &&
                    blocked_actor_stats.collected >= pickup_amount(100),
-               "actor1 must retain a shared target when actor0 is unreachable") &&
+                   "actor1 must retain a shared target when actor0 is unreachable") &&
+         ok;
+    std::cout << "QUALITY_SUMMARY cases=" << quality_cases
+              << " legal=" << quality_legal
+              << " known_risk_violations=" << quality_risk_violations
+              << " simulated_collected=" << quality_collected
+              << " successful_moves=" << quality_moved << '\n';
+    ok = check(quality_legal == quality_cases,
+               "quality corpus must have only legal outputs") &&
+         ok;
+    ok = check(quality_risk_violations == 0,
+               "quality corpus must have no known-risk route violations") &&
+         ok;
+    ok = check(quality_collected > 0 && quality_moved > 0,
+               "quality corpus must demonstrate immediate pickup and movement") &&
+         ok;
+    return ok;
+}
+#endif
+
+#if GOLDRUSH_TURBO_PLANNER
+bool test_turbo_snapshot_id_mapping() {
+    GameInput input = blank_input();
+    input.my_units[0] = Position{8, 8};
+    input.my_units[1] = Position{8, 9};
+    input.snapshot_valid = 1;
+    for (int index = 0; index < REGION_COUNT; ++index) {
+        input.snapshot.regions[index].id = index + 1;
+    }
+    // Put the strongest right-region record in slot zero and move the weak
+    // center record to slot four. Correct code must use id, not array order.
+    input.snapshot.regions[0].id = 5;
+    input.snapshot.regions[0].gold_remaining = 1000;
+    input.snapshot.regions[0].gold_generated = 1000;
+    input.snapshot.regions[4].id = 1;
+
+    const PersistentState before_state = g_state;
+    const GameOutput output = moveDecision(&input);
+    Simulation simulation{};
+    simulate_public_fast_output(input, output, simulation);
+    bool ok = true;
+    ok = check(output_is_legal(output) && output.vp == 0,
+               "turbo snapshot-id output must be legal with vp=0") &&
+         ok;
+    ok = check(std::memcmp(&g_state, &before_state, sizeof(g_state)) == 0,
+               "turbo snapshot-id decision must not mutate persistent state") &&
+         ok;
+    ok = check(simulation.positions[0].col > input.my_units[0].col &&
+                   simulation.positions[1].col > input.my_units[1].col,
+               "snapshot id=5 must direct both routes toward the right region") &&
          ok;
     return ok;
 }
@@ -570,7 +782,7 @@ bool test_planner_uses_order_and_split() {
 
     const GameOutput output = moveDecision(&input);
     bool ok = true;
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     ok = check(output_is_legal(output),
                "fast planner must keep shared-target output legal") &&
          ok;
@@ -714,7 +926,7 @@ bool test_enemy_timing_and_competition() {
     return ok;
 }
 
-bool test_old_enemy_memory_is_soft_and_decays() {
+[[maybe_unused]] bool test_old_enemy_memory_is_soft_and_decays() {
     GameInput first = blank_input();
     first.visible_enemies[0] = Position{8, 9};
     moveDecision(&first);
@@ -782,7 +994,45 @@ bool test_legality_determinism_and_fallback() {
     return ok;
 }
 
-bool test_invalid_input_is_state_neutral_and_extremes_are_safe() {
+#if GOLDRUSH_TURBO_PLANNER
+bool test_turbo_invalid_entrypoints() {
+    bool ok = true;
+    const GameOutput expected = fallback_output();
+
+    auto check_invalid = [&ok](const GameInput* input, const char* label) {
+        const PersistentState before_state = g_state;
+        const GameOutput first = moveDecision(input);
+        const GameOutput second = moveDecision(input);
+        ok = check(output_is_legal(first) && output_equal(first, second), label) &&
+             ok;
+        ok = check(output_equal(first, fallback_output()) && first.vp == 0,
+                   "turbo invalid input must use the fixed vp=0 fallback") &&
+             ok;
+        ok = check(std::memcmp(&g_state, &before_state, sizeof(g_state)) == 0,
+                   "turbo invalid input must not mutate persistent state") &&
+             ok;
+    };
+
+    check_invalid(nullptr, "turbo nullptr input must be legal and deterministic");
+
+    GameInput out_of_bounds = blank_input();
+    out_of_bounds.my_units[0] = Position{-1, 0};
+    check_invalid(&out_of_bounds,
+                  "turbo out-of-bounds units must be legal and deterministic");
+
+    GameInput overlap = blank_input();
+    overlap.my_units[1] = overlap.my_units[0];
+    check_invalid(&overlap,
+                  "turbo overlapping units must be legal and deterministic");
+
+    ok = check(output_is_legal(expected) && expected.vp == 0,
+               "the fixed fallback used by turbo invalid tests must be legal") &&
+         ok;
+    return ok;
+}
+#endif
+
+[[maybe_unused]] bool test_invalid_input_is_state_neutral_and_extremes_are_safe() {
     reset_persistent_state(g_state);
     GameInput seed = blank_input();
     seed.grid[8][9] = TERRAIN_WALL;
@@ -875,7 +1125,7 @@ bool test_invalid_input_is_state_neutral_and_extremes_are_safe() {
     return ok;
 }
 
-bool test_wall_memory_and_fog_timestamp() {
+[[maybe_unused]] bool test_wall_memory_and_fog_timestamp() {
     GameInput first = fog_input();
     reveal_view(first, first.my_units[0]);
     reveal_view(first, first.my_units[1]);
@@ -906,7 +1156,7 @@ bool test_wall_memory_and_fog_timestamp() {
     return ok;
 }
 
-bool test_path_does_not_explore_along_the_way() {
+[[maybe_unused]] bool test_path_does_not_explore_along_the_way() {
     GameInput first = fog_input();
     reveal_view(first, first.my_units[0]);
     reveal_view(first, first.my_units[1]);
@@ -977,7 +1227,7 @@ bool test_unknown_path_penalty_is_role_symmetric() {
     return ok;
 }
 
-bool test_dynamic_memory_is_discounted_and_reset() {
+[[maybe_unused]] bool test_dynamic_memory_is_discounted_and_reset() {
     GameInput first = blank_input();
     first.grid[8][9] = 10;
     moveDecision(&first);
@@ -1065,7 +1315,7 @@ bool test_exploration_targets_deduplicate_views() {
     return ok;
 }
 
-bool test_snapshot_direction_and_region_boundaries() {
+[[maybe_unused]] bool test_snapshot_direction_and_region_boundaries() {
     bool ok = true;
     ok = check(region_for_position(Position{4, 4}) == REGION_CENTER &&
                    region_for_position(Position{3, 4}) == REGION_TOP &&
@@ -1091,7 +1341,7 @@ bool test_snapshot_direction_and_region_boundaries() {
              top_simulation);
     const bool top_moves_up = top_simulation.positions[0].row < 8 ||
                               top_simulation.positions[1].row < 8;
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     (void)top_moves_up;
 #endif
 
@@ -1111,13 +1361,13 @@ bool test_snapshot_direction_and_region_boundaries() {
              right_output.order, right_simulation);
     const bool right_moves_right = right_simulation.positions[0].col > 8 ||
                                    right_simulation.positions[1].col > 12;
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     (void)right_moves_right;
 #endif
 
     ok = check(g_state.regions[REGION_RIGHT].heat > 0,
                "a valid snapshot must update the selected region heat") && ok;
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     ok = check(output_is_legal(top_output) && output_is_legal(right_output),
                "fast snapshot decisions must remain legal") &&
          ok;
@@ -1130,7 +1380,7 @@ bool test_snapshot_direction_and_region_boundaries() {
     return ok;
 }
 
-bool test_snapshot_throughput_and_visible_gold_priority() {
+[[maybe_unused]] bool test_snapshot_throughput_and_visible_gold_priority() {
     RegionStat productive{};
     productive.gold_generated = 400;
     productive.gold_collected = 400;
@@ -1189,13 +1439,13 @@ bool test_snapshot_throughput_and_visible_gold_priority() {
                                center_simulation.positions[1].col;
     const int right_columns = right_simulation.positions[0].col +
                               right_simulation.positions[1].col;
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     (void)center_columns;
     (void)right_columns;
 #endif
     const Position right_region{8, 13};
     const Position inner_center{8, 7};
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     ok = check(output_is_legal(center_output) && output_is_legal(right_output),
                "fast throughput decisions must remain legal") &&
          ok;
@@ -1230,7 +1480,7 @@ bool test_snapshot_throughput_and_visible_gold_priority() {
     return ok;
 }
 
-bool test_adaptive_region_density_freshness_and_hysteresis() {
+[[maybe_unused]] bool test_adaptive_region_density_freshness_and_hysteresis() {
     RegionStat peripheral_density{};
     peripheral_density.gold_generated = 52;
     peripheral_density.gold_collected = 52;
@@ -1307,7 +1557,7 @@ bool test_adaptive_region_density_freshness_and_hysteresis() {
     return ok;
 }
 
-bool test_region_commitment_is_directional_and_symmetric() {
+[[maybe_unused]] bool test_region_commitment_is_directional_and_symmetric() {
     const int regions[REGION_COUNT] = {REGION_CENTER, REGION_TOP, REGION_LEFT,
                                        REGION_BOTTOM, REGION_RIGHT};
     const Position targets[REGION_COUNT] = {
@@ -1316,7 +1566,7 @@ bool test_region_commitment_is_directional_and_symmetric() {
     const Position comparisons[REGION_COUNT] = {
         Position{0, 0}, Position{13, 8}, Position{8, 13}, Position{3, 8},
         Position{8, 3}};
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     (void)targets;
     (void)comparisons;
 #endif
@@ -1341,11 +1591,11 @@ bool test_region_commitment_is_directional_and_symmetric() {
         const int end_distance =
             distance_to_region(simulation.positions[0], regions[index]) +
             distance_to_region(simulation.positions[1], regions[index]);
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
         (void)start_distance;
         (void)end_distance;
 #endif
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
         ok = check(output_is_legal(output),
                    "fast regional decisions must remain legal") &&
              ok;
@@ -1402,7 +1652,7 @@ GameInput vision_input(const int round, const int held_gold) {
     return input;
 }
 
-bool test_selective_vision_policy() {
+[[maybe_unused]] bool test_selective_vision_policy() {
     bool ok = true;
 
     seed_vision_history(Position{8, 8}, Position{0, 0});
@@ -1504,7 +1754,7 @@ bool test_vision_postprocess_preserves_plan() {
     return ok;
 }
 
-bool test_vision_cooldown_budget_and_reset() {
+[[maybe_unused]] bool test_vision_cooldown_budget_and_reset() {
     GameInput first = vision_input(0, 100);
     const GameOutput first_output = moveDecision(&first);
     const int spent_after_first = g_state.vision_spent;
@@ -1608,7 +1858,7 @@ bool test_endgame_weight_and_dynamic_roles() {
     ok = check(left_model.miner_actor == 1 && right_model.miner_actor == 0,
                "miner/explorer assignment must respond to held gold") &&
          ok;
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     ok = check(output_is_legal(left_output) && output_is_legal(right_output),
                "fast held-gold decisions must remain legal") &&
          ok;
@@ -1665,10 +1915,15 @@ int main() {
     bool ok = true;
     ok = test_repeated_pickup() && ok;
     ok = test_fast_search_reaches_six_step_gold() && ok;
+#if !GOLDRUSH_TURBO_PLANNER
     ok = test_fast_search_balances_safe_exploration() && ok;
+#endif
     ok = test_bounded_balanced_allocation() && ok;
-#if GOLDRUSH_FAST_PLANNER
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     ok = test_fast_public_safety_and_targeting() && ok;
+#endif
+#if GOLDRUSH_TURBO_PLANNER
+    ok = test_turbo_snapshot_id_mapping() && ok;
 #endif
     ok = test_full_tie_prefers_successful_movement() && ok;
     ok = test_collision_then_continue() && ok;
@@ -1678,21 +1933,36 @@ int main() {
     ok = test_npc_trample() && ok;
     ok = test_sparse_dynamic_log_consistency() && ok;
     ok = test_enemy_timing_and_competition() && ok;
+#if !GOLDRUSH_TURBO_PLANNER
     ok = test_old_enemy_memory_is_soft_and_decays() && ok;
+#endif
     ok = test_legality_determinism_and_fallback() && ok;
+#if GOLDRUSH_TURBO_PLANNER
+    ok = test_turbo_invalid_entrypoints() && ok;
+#endif
+#if !GOLDRUSH_TURBO_PLANNER
     ok = test_invalid_input_is_state_neutral_and_extremes_are_safe() && ok;
     ok = test_wall_memory_and_fog_timestamp() && ok;
     ok = test_path_does_not_explore_along_the_way() && ok;
+#endif
     ok = test_unknown_path_penalty_is_role_symmetric() && ok;
+#if !GOLDRUSH_TURBO_PLANNER
     ok = test_dynamic_memory_is_discounted_and_reset() && ok;
+#endif
     ok = test_exploration_targets_deduplicate_views() && ok;
+#if !GOLDRUSH_TURBO_PLANNER
     ok = test_snapshot_direction_and_region_boundaries() && ok;
     ok = test_snapshot_throughput_and_visible_gold_priority() && ok;
     ok = test_adaptive_region_density_freshness_and_hysteresis() && ok;
     ok = test_region_commitment_is_directional_and_symmetric() && ok;
+#endif
+#if !GOLDRUSH_TURBO_PLANNER
     ok = test_selective_vision_policy() && ok;
+#endif
     ok = test_vision_postprocess_preserves_plan() && ok;
+#if !GOLDRUSH_TURBO_PLANNER
     ok = test_vision_cooldown_budget_and_reset() && ok;
+#endif
     ok = test_endgame_weight_and_dynamic_roles() && ok;
     ok = test_deterministic_history_sequence() && ok;
     if (!ok) {
