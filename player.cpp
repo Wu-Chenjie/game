@@ -10,6 +10,14 @@
 
 #include "game_api.h"
 
+#ifndef GOLDRUSH_FAST_PLANNER
+#define GOLDRUSH_FAST_PLANNER 0
+#endif
+
+#if GOLDRUSH_FAST_PLANNER != 0 && GOLDRUSH_FAST_PLANNER != 1
+#error "GOLDRUSH_FAST_PLANNER must be exactly 0 or 1"
+#endif
+
 namespace {
 
 constexpr int ACTION_COUNT = 5;
@@ -1775,7 +1783,8 @@ bool lexicographically_less(const int lhs[S], const int rhs[S]) {
     return false;
 }
 
-bool better_candidate(const Candidate& candidate, const Candidate& best) {
+[[maybe_unused]] bool better_candidate(const Candidate& candidate,
+                                       const Candidate& best) {
     if (candidate.final_gold != best.final_gold) {
         return candidate.final_gold > best.final_gold;
     }
@@ -1808,8 +1817,9 @@ bool better_candidate(const Candidate& candidate, const Candidate& best) {
     return lexicographically_less(candidate.actions, best.actions);
 }
 
-Candidate evaluate_candidate(const Model& model, const int actions[S],
-                             const int k, const int order) {
+[[maybe_unused]] Candidate evaluate_candidate(const Model& model,
+                                              const int actions[S],
+                                              const int k, const int order) {
     const ScenarioEvaluation hard =
         evaluate_scenario(model, actions, k, order, OUR_TURN_FIRST);
     const ScenarioEvaluation soft =
@@ -1944,8 +1954,8 @@ void save_path_set(const PathNode nodes[PATH_BEAM_WIDTH], const int count,
     }
 }
 
-void generate_actor_paths(const Model& model, const int actor,
-                          PathSet output[S + 1]) {
+[[maybe_unused]] void generate_actor_paths(const Model& model, const int actor,
+                                           PathSet output[S + 1]) {
     PathNode beam[PATH_BEAM_WIDTH]{};
     int beam_count = 1;
     for (int index = 0; index < S; ++index) {
@@ -2016,6 +2026,322 @@ GameOutput fallback_output() {
     return output;
 }
 
+// The fast planner is deliberately independent from Model/path generation.
+// It makes at most 14 candidates (k=0..6 and both execution orders), and each
+// candidate executes exactly six bounded greedy steps.  The full planner above
+// remains the default/reversible path when the macro is zero.
+struct FastTarget {
+    Position position;
+    long long value;
+    bool valid;
+};
+
+struct FastCandidate {
+    int actions[S];
+    int k;
+    int order;
+    long long collected;
+    int moved;
+    int target_progress;
+};
+
+int fast_cell_value(const GameInput& input, const int row, const int col) {
+    if (!in_bounds(row, col)) {
+        return TERRAIN_WALL;
+    }
+    const int visible = input.grid[row][col];
+    if (visible != TERRAIN_UNKNOWN) {
+        return visible;
+    }
+    if (g_state.terrain[row][col] == TERRAIN_WALL) {
+        return TERRAIN_WALL;
+    }
+    if (g_state.bomb_state[row][col] == BOMB_PRESENT) {
+        return -3;
+    }
+    return TERRAIN_UNKNOWN;
+}
+
+bool fast_visible_enemy_at(const GameInput& input, const int row,
+                           const int col) {
+    for (int index = 0; index < 2; ++index) {
+        if (input.visible_enemies[index].row == row &&
+            input.visible_enemies[index].col == col) {
+            return true;
+        }
+    }
+    const int current_round = input.round < 0 ? 0 : input.round;
+    return g_state.enemy_last_seen[row][col] == current_round &&
+           g_state.enemy_present[row][col];
+}
+
+int fast_npc_count_at(const GameInput& input, const int row, const int col) {
+    const int current_round = input.round < 0 ? 0 : input.round;
+    if (g_state.npc_last_seen[row][col] == current_round) {
+        return g_state.npc_count[row][col];
+    }
+    int count = 0;
+    int limit = clamp_int(input.num_visible_npcs, 0, MAX_NPCS);
+    for (int index = 0; index < limit; ++index) {
+        if (input.visible_npcs[index].pos.row == row &&
+            input.visible_npcs[index].pos.col == col) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool fast_safe_destination(const GameInput& input, const Position& target,
+                           const Position positions[2], const int actor) {
+    if (!in_bounds(target.row, target.col) ||
+        same_position(target, positions[1 - actor])) {
+        return false;
+    }
+    const int cell = fast_cell_value(input, target.row, target.col);
+    if (cell == TERRAIN_WALL || cell == -3 ||
+        fast_visible_enemy_at(input, target.row, target.col) ||
+        fast_npc_count_at(input, target.row, target.col) >= 3) {
+        return false;
+    }
+    return true;
+}
+
+void fast_append_action(int actions[5], int& count, const int action) {
+    if (action < 0 || action >= ACTION_COUNT) {
+        return;
+    }
+    for (int index = 0; index < count; ++index) {
+        if (actions[index] == action) {
+            return;
+        }
+    }
+    actions[count++] = action;
+}
+
+int fast_action_towards(const Position& current, const Position& target,
+                       const int actor, const int local_step,
+                       const int round, int preferred[5]) {
+    int count = 0;
+    const int row_delta = target.row - current.row;
+    const int col_delta = target.col - current.col;
+    // Alternate the primary axis only when both choices are equally useful;
+    // the actor/round tie-break is fixed and makes route shape deterministic.
+    const bool row_first = ((actor + local_step + round) & 1) == 0;
+    const int row_action = row_delta < 0 ? 0 : (row_delta > 0 ? 1 : -1);
+    const int col_action = col_delta < 0 ? 2 : (col_delta > 0 ? 3 : -1);
+    if (row_first) {
+        fast_append_action(preferred, count, row_action);
+        fast_append_action(preferred, count, col_action);
+    } else {
+        fast_append_action(preferred, count, col_action);
+        fast_append_action(preferred, count, row_action);
+    }
+    // If a direct step is blocked, try the other axes in a stable order.  The
+    // caller falls back to wait after all movement options are rejected.
+    fast_append_action(preferred, count, 0);
+    fast_append_action(preferred, count, 1);
+    fast_append_action(preferred, count, 2);
+    fast_append_action(preferred, count, 3);
+    return count;
+}
+
+Position fast_exploration_target(const GameInput& input, const int actor) {
+    Position target = input.my_units[actor];
+    const int direction = ((clamp_int(input.round, 0, VISION_LAST_ROUND) / S) +
+                           actor) & 3;
+    for (int step = 0; step < S; ++step) {
+        const Position next{target.row + DR[direction],
+                             target.col + DC[direction]};
+        if (!in_bounds(next.row, next.col)) {
+            break;
+        }
+        target = next;
+    }
+    return target;
+}
+
+FastTarget fast_find_target(const GameInput& input, const int actor,
+                            const bool forbid_first,
+                            const Position& first_target) {
+    FastTarget result{input.my_units[actor], 0, false};
+    const Position origin = input.my_units[actor];
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            const int amount = input.grid[row][col];
+            if (amount <= 0 ||
+                (forbid_first && row == first_target.row &&
+                 col == first_target.col)) {
+                continue;
+            }
+            if (fast_visible_enemy_at(input, row, col) ||
+                fast_npc_count_at(input, row, col) >= 3) {
+                continue;
+            }
+            const int distance = absolute_difference(origin.row, row) +
+                                 absolute_difference(origin.col, col);
+            if (distance > S) {
+                continue;
+            }
+            const long long score = pickup_amount(amount) * 1000LL -
+                                    distance * 17LL;
+            if (!result.valid || score > result.value ||
+                (score == result.value &&
+                 (row < result.position.row ||
+                  (row == result.position.row && col < result.position.col)))) {
+                result.position = Position{row, col};
+                result.value = score;
+                result.valid = true;
+            }
+        }
+    }
+    return result;
+}
+
+int fast_choose_action(const GameInput& input, const Position positions[2],
+                       const int actor, const Position& target,
+                       const int local_step) {
+    int preferred[5]{};
+    int count = fast_action_towards(positions[actor], target, actor,
+                                    local_step, input.round, preferred);
+    for (int index = 0; index < count; ++index) {
+        if (fast_safe_destination(
+                input,
+                Position{positions[actor].row + DR[preferred[index]],
+                         positions[actor].col + DC[preferred[index]]},
+                positions, actor)) {
+            return preferred[index];
+        }
+    }
+    return 4;
+}
+
+void fast_collect_at(const GameInput& input, const Position& position,
+                     Position visited[2 * S], int remaining[2 * S],
+                     int& visited_count, FastCandidate& candidate) {
+    const int cell = input.grid[position.row][position.col];
+    if (cell <= 0) {
+        return;
+    }
+    int found = -1;
+    for (int index = 0; index < visited_count; ++index) {
+        if (same_position(visited[index], position)) {
+            found = index;
+            break;
+        }
+    }
+    if (found < 0 && visited_count < 2 * S) {
+        found = visited_count++;
+        visited[found] = position;
+        remaining[found] = cell;
+    }
+    if (found >= 0 && remaining[found] > 0) {
+        const int pickup = static_cast<int>(pickup_amount(remaining[found]));
+        candidate.collected += pickup;
+        remaining[found] -= pickup;
+    }
+}
+
+void fast_build_candidate(const GameInput& input,
+                          const FastTarget targets[2], const int k,
+                          const int order, FastCandidate& candidate) {
+    candidate = FastCandidate{};
+    candidate.k = k;
+    candidate.order = order;
+    for (int index = 0; index < S; ++index) {
+        candidate.actions[index] = 4;
+    }
+
+    Position positions[2] = {input.my_units[0], input.my_units[1]};
+    Position visited[2 * S]{};
+    int remaining[2 * S]{};
+    int visited_count = 0;
+    const int lengths[2] = {k, S - k};
+    const int actors[2] = {order, 1 - order};
+    for (int sequence = 0; sequence < 2; ++sequence) {
+        const int actor = actors[sequence];
+        const Position exploration = fast_exploration_target(input, actor);
+        const Position target = targets[actor].valid
+                                    ? targets[actor].position
+                                    : exploration;
+        const int initial_distance =
+            absolute_difference(positions[actor].row, target.row) +
+            absolute_difference(positions[actor].col, target.col);
+        for (int local_step = 0; local_step < lengths[actor]; ++local_step) {
+            const int action = fast_choose_action(
+                input, positions, actor, target, local_step);
+            const int output_index = actor == 0 ? local_step : k + local_step;
+            candidate.actions[output_index] = action;
+            const Position next{positions[actor].row + DR[action],
+                                positions[actor].col + DC[action]};
+            if (action != 4 && fast_safe_destination(input, next, positions,
+                                                     actor)) {
+                positions[actor] = next;
+                ++candidate.moved;
+                fast_collect_at(input, positions[actor], visited, remaining,
+                                visited_count, candidate);
+            }
+        }
+        const int final_distance =
+            absolute_difference(positions[actor].row, target.row) +
+            absolute_difference(positions[actor].col, target.col);
+        candidate.target_progress += initial_distance - final_distance;
+    }
+}
+
+bool fast_candidate_better(const FastCandidate& candidate,
+                           const FastCandidate& best, const bool found) {
+    if (!found) {
+        return true;
+    }
+    if (candidate.collected != best.collected) {
+        return candidate.collected > best.collected;
+    }
+    if (candidate.moved != best.moved) {
+        return candidate.moved > best.moved;
+    }
+    if (candidate.target_progress != best.target_progress) {
+        return candidate.target_progress > best.target_progress;
+    }
+    const int candidate_balance = candidate.k > 3 ? candidate.k - 3 : 3 - candidate.k;
+    const int best_balance = best.k > 3 ? best.k - 3 : 3 - best.k;
+    if (candidate_balance != best_balance) {
+        return candidate_balance < best_balance;
+    }
+    if (candidate.order != best.order) {
+        return candidate.order < best.order;
+    }
+    return lexicographically_less(candidate.actions, best.actions);
+}
+
+[[maybe_unused]] GameOutput fast_plan_after_observe(const GameInput* input) {
+    FastTarget targets[2]{};
+    targets[0] = fast_find_target(*input, 0, false, Position{-1, -1});
+    targets[1] = fast_find_target(*input, 1, targets[0].valid,
+                                  targets[0].position);
+
+    FastCandidate best{};
+    bool found = false;
+    for (int k = 0; k <= S; ++k) {
+        for (int order = 0; order <= 1; ++order) {
+            FastCandidate candidate{};
+            fast_build_candidate(*input, targets, k, order, candidate);
+            if (fast_candidate_better(candidate, best, found)) {
+                best = candidate;
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        return fallback_output();
+    }
+    GameOutput output{};
+    std::memcpy(output.actions, best.actions, sizeof(output.actions));
+    output.k = best.k;
+    output.order = best.order;
+    output.vp = 0;
+    return output;
+}
+
 GameOutput plan(const GameInput* input) {
     // Reject an invalid unit layout before any persistent observation.  In
     // particular, do not feed arbitrary coordinates to reset heuristics or
@@ -2024,6 +2350,9 @@ GameOutput plan(const GameInput* input) {
         return fallback_output();
     }
     observe_input(input);
+#if GOLDRUSH_FAST_PLANNER
+    return fast_plan_after_observe(input);
+#else
     const Model model = make_model_with_memory(input, &g_state);
     if (!model.valid) {
         return fallback_output();
@@ -2077,6 +2406,7 @@ GameOutput plan(const GameInput* input) {
     output.order = best.order;
     output.vp = 0;
     return output;
+#endif
 }
 
 }  // namespace

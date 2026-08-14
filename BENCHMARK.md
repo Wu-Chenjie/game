@@ -360,3 +360,53 @@ ASAN+UBSAN、ABI 与体积门禁均通过。
 `0.00019--0.02392 ms`（`190--23920 ns`）。因此 PR-12 只能作为行为等价的
 提速基础，不能作为最终参赛候选；该服务器证据明确触发 PR-13 的有界策略简化。
 主线程已清理服务器临时目录并退出服务器会话。
+
+## PR-13 极速直连规划器（候选，默认关闭）
+
+PR-13 新增严格取值为 `0/1` 的编译开关 `GOLDRUSH_FAST_PLANNER`，默认值为 `0`。
+宏为 `0` 时完全保留 PR-12 的 Model、双角色路径束和联合候选规划；宏为 `1` 时
+`moveDecision` 仍使用同一 ABI、同一观察/视野/预算/跨局重置流程，但在观察之后走
+独立的极速直连规划器，不调用 `make_model_with_memory`、`generate_actor_paths` 或
+`evaluate_candidate`。在每次决策中，它先按当前可见、可在六步内到达、且不落入已知
+墙/炸弹/可见敌人/三个以上 NPC 的金币格为两个角色各选一个确定性目标；没有目标时
+按回合与角色固定方向做探索。随后枚举 `k=0..6` 和两个执行顺序，共最多 14 个候选，
+每个候选严格模拟两个角色合计六个贪心动作，动作优先缩短目标曼哈顿距离，遇到风险
+或队友占位则尝试固定顺序的其他方向，最后等待。评分顺序为已估算拾取金币、成功
+移动步数、目标距离进展、靠近三三分割点、执行顺序和字典序；候选使用固定小数组，
+不分配堆内存、不计时、不随机、不访问网络。金币重复进入在候选内用至多 12 个访问
+格的小日志保留剩余量，防止重复拾取被重复计算。
+
+复杂度上界可审计：目标扫描最多 `2*17*17` 个格点；候选最多 `14*6` 个动作；每步
+动作最多检查 4 个方向、最多 12 个金币访问日志，NPC 检查最多 7 个槽位。该路径
+不构建约 10,304 个联合束候选。安全策略只承诺已知墙、当前炸弹、当前可见敌人、
+三个以上当前 NPC 和队友占位不主动进入；迷雾格允许作为探索步，仍可能在未知动态上
+承担信息不完全风险。
+
+可重复命令：
+
+```sh
+make final-check                 # 默认宏 0，PR-12 回滚路径
+make fast-final-check             # 宏 1 的严格构建、单测、fuzz、sanitizer、ABI
+make fast-benchmark               # 384/64，早/中/晚各 384 个稳态样本
+```
+
+`make fast-benchmark` 的 benchmark translation unit 在 fast 模式下将真实公开
+`moveDecision` 调用作为 hot replay，输出仍逐字节与被测公开调用比较，因此
+`hot_mismatches` 有实际含义；已废弃的重型 Model/path/joint 槽位报告为零。以下是同一
+macOS 工作站、同一构建和 `384/64` 口径下连续三次原始总分布（单位 ns）：
+
+```text
+run1 SUMMARY samples=1152 avg_ns=2274 p50_ns=1916 p90_ns=3292 p95_ns=3625 p99_ns=4250 max_ns=4500
+run1 checksum=1293786217536717022 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY samples=1152 avg_ns=2275 p50_ns=1792 p90_ns=3167 p95_ns=3417 p99_ns=4792 max_ns=10250
+run2 checksum=1293786217536717022 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY samples=1152 avg_ns=2591 p50_ns=2250 p90_ns=3875 p95_ns=4041 p99_ns=4250 max_ns=4542
+run3 checksum=1293786217536717022 illegal_outputs=0 hot_mismatches=0
+```
+
+三次均满足本任务门槛 `P90<=12000 ns`、`P99<=20000 ns`，checksum 稳定且无非法
+输出/热回放不一致。`make fast-final-check` 还通过了 fast 单测、固定种子 10,000
+输入双遍 fuzz（checksum `9587441311374797825`）、ASAN+UBSAN 和 `moveDecision` ABI
+门禁；默认宏 0 的 `make final-check` 也通过。PR-13 仍未在赛事服务器或比赛平台做
+A/B，未改变默认宏，不能据此宣称对手胜率或平台收益提升；未知迷雾动态、金币路径
+绕墙能力和区域快照利用仍明显弱于 PR-12，是提交前必须由主线程实战验证的残余风险。
