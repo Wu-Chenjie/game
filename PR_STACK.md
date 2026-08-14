@@ -636,3 +636,57 @@ fast 产物大小为 33,968 字节，导出唯一 `moveDecision`。上述是 Lun
 主线程结论：PR13 Fast 是延迟/先手机制证据和可回滚实验路径，不支持总胜率提升，
 不设为默认，也不作为最终参赛候选。后续应优化 P50/逐回合 cost，并恢复策略质量后
 再进行受控 A/B；默认保留宏 0 的 PR12 完整规划器。
+
+## PR-14 `codex/pr-14-stateless-turbo`（待主线程审核）
+
+基础：PR-13 主线程本地合入提交
+`b485e222e8615a39fa12463b64b4721928d684e8`。
+
+Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr14-stateless-turbo`。
+
+文件所有权仅限 `player.cpp`、`tests/test_player.cpp`、`tests/benchmark_player.cpp`、
+`Makefile`、`BENCHMARK.md` 和 `PR_STACK.md`；不得修改 `game_api.h` 或其他文件，
+不得连接赛事服务器/平台，不得 push、创建或合并远端 PR。
+
+设计边界：新增严格 `GOLDRUSH_TURBO_PLANNER=0/1`，默认 `0`，并与
+`GOLDRUSH_FAST_PLANNER=1` 互斥报错。Turbo=1 时公开 `moveDecision` 直接进入
+完全无状态路径：不调用 `observe_input`、`make_model_with_memory`、
+`generate_actor_paths`、`evaluate_candidate`、`choose_vision_purchase`，不读写
+`g_state`，不堆分配、不计时、不随机、不 IO/网络，`vp=0`。它单次扫描当前输入网格
+同时选两个角色的六步内金币目标，按有限重复拾金估值决定分割点，使用固定数组和共享
+访问日志做一条贪心路线；目标缺失时按输入快照或分散 waypoint 探索。每次移动检查
+边界、已知墙/炸弹、可见敌人、3+ NPC 和队友占位，未知雾格允许探索。
+
+主线程审核门禁：
+
+- 检查真实 worktree、branch、HEAD、精确 base/merge-base、clean 状态、完整 diff 和
+  越界文件；确认默认宏 0 与现有 fast=1 行为未改变；确认 FAST/TURBO 同时启用会失败；
+- 独立运行 `git diff --check`、`make final-check`、`make fast-final-check` 和
+  `make turbo-final-check`；Turbo 另运行固定种子 10,000 输入双遍 fuzz、ASAN+UBSAN、
+  唯一 `moveDecision` ABI 与 `<16 MiB` 门禁；
+- `make turbo-benchmark` 使用相同 `384/64` 输入族连续三次，三次总 P90 均 `<=2000 ns`、
+  P99 均 `<=3500 ns`，checksum 稳定，`illegal_outputs=0`、`hot_mismatches=0`；
+- `QUALITY_SUMMARY` 必须统计合法率、已知风险违规、即时模拟拾金/移动，并覆盖五类
+  风险、远大堆胜过近六金、actor0 封锁时 actor1 采金和共享目标不重复计收益；
+- 仅在主线程重新审查及服务器/受控平台 A/B 后决定是否进入下一依赖栈；不据本地
+  benchmark 或质量语料宣称平台胜率提升，默认宏 0/PR-13 始终可回滚。
+
+Luna 本地实现与证据：分支 `codex/pr-14-stateless-turbo`，HEAD/提交由主线程
+审核时核对；修改文件为上述六个授权文件，未触及 `game_api.h` 或范围外文件。
+Turbo 质量摘要为：
+
+```text
+QUALITY_SUMMARY cases=8 legal=8 known_risk_violations=0 simulated_collected=470 successful_moves=45
+```
+
+最终一阶 Turbo 路径在同一 macOS `384/64` benchmark 的三次原始总摘要为：
+
+```text
+run1 avg=424 p50=292 p90=834 p95=875 p99=959 max=4916 checksum=18148319124739633229 illegal=0 hot=0
+run2 avg=405 p50=292 p90=792 p95=834 p99=917 max=1042 checksum=18148319124739633229 illegal=0 hot=0
+run3 avg=401 p50=291 p90=792 p95=875 p99=958 max=5625 checksum=18148319124739633229 illegal=0 hot=0
+```
+
+Turbo fuzz 双遍 checksum 为 `6687440984626009241`。以上仅为 Luna worktree 的本地
+证据；官方服务器构建、产物哈希、P50/逐回合 cost 与对手 A/B 仍由主线程独立完成，
+且在主线程审核前不得创建/合并 PR。

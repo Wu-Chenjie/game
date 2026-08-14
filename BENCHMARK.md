@@ -446,3 +446,59 @@ PR13 Fast 的三场胜利全部来自 `player270/Alpha牛`，即 Alpha 牛的三
 结论：PR13 Fast 保留为可回滚的延迟/先后手机制实验路径，默认仍使用宏 0 的 PR12
 完整规划器，不能作为最终参赛候选。后续优化目标应从整局 P90 转向 P50/逐回合 cost，
 同时恢复和验证策略质量，再进行受控平台 A/B。
+
+## PR-14 无状态 Turbo 规划器（实验，默认关闭）
+
+PR-14 基于 PR-13 已合入提交 `b485e222e8615a39fa12463b64b4721928d684e8`，新增严格
+取值为 `0/1` 的 `GOLDRUSH_TURBO_PLANNER`。默认值为 `0`；当它与
+`GOLDRUSH_FAST_PLANNER=1` 同时启用时，编译会明确失败。宏为 `1` 时，公开
+`moveDecision` 直接进入完全无状态路径：只读取当前 `GameInput`，不调用
+`observe_input`、`make_model_with_memory`、`generate_actor_paths`、
+`evaluate_candidate` 或 `choose_vision_purchase`，不读写 `g_state`，不分配堆内存、
+不计时、不随机、不做 IO/网络访问，且 `vp` 固定为 0。
+
+实现先以一个 row-major 网格扫描同时为两个角色选择六步内可达的可见金币目标；
+金币评分按实际 `pickup_amount` 对有限次重复访问估值，远处大堆因此可胜过近处六金小堆。
+随后根据两个目标的价值决定固定分割点，以一条确定性、固定数组、至多六步的贪心路线
+执行；共享访问日志避免两个角色对同一金币重复计收益。每个动作都会检查边界、已知墙、
+当前炸弹、可见敌人、当前可见三个以上 NPC 以及队友当前占位。没有金币目标时使用
+输入中的快照区域或分散的固定区域 waypoint；未知雾格仍允许探索。算法不声称绕过
+未知雾格的动态风险，也不声称平台胜率提升。
+
+新增 Makefile 入口：
+
+```sh
+make turbo-final-check
+make turbo-benchmark       # 384/64，早/中/晚各 384 个稳态样本
+make turbo-fuzz
+```
+
+`turbo-final-check` 覆盖 Turbo 严格共享库、单测、benchmark、固定种子 10,000 输入
+双遍 fuzz、ASAN+UBSAN、唯一 `moveDecision` ABI 与 16 MiB 体积门禁。Turbo 公共质量
+语料输出 `QUALITY_SUMMARY`，至少统计合法输出、已知风险违规、即时模拟拾金与成功移动，
+并用专项案例覆盖墙/炸弹/可见敌人/3+ NPC/队友五类风险、远大堆优于近六金小堆、
+actor0 被封锁时 actor1 仍采金，以及共享目标不重复计收益。
+
+同一 macOS 工作站、同一 `384/64` 口径、最终一阶 Turbo 路径连续三次原始摘要如下；
+三次均满足 `P90<=2000 ns`、`P99<=3500 ns`，checksum 稳定，且没有非法输出或热回放
+不一致：
+
+```text
+run1 SUMMARY samples=1152 avg_ns=424 p50_ns=292 p90_ns=834 p95_ns=875 p99_ns=959 max_ns=4916
+run1 checksum=18148319124739633229 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY samples=1152 avg_ns=405 p50_ns=292 p90_ns=792 p95_ns=834 p99_ns=917 max_ns=1042
+run2 checksum=18148319124739633229 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY samples=1152 avg_ns=401 p50_ns=291 p90_ns=792 p95_ns=875 p99_ns=958 max_ns=5625
+run3 checksum=18148319124739633229 illegal_outputs=0 hot_mismatches=0
+```
+
+Turbo 单测质量摘要为：
+
+```text
+QUALITY_SUMMARY cases=8 legal=8 known_risk_violations=0 simulated_collected=470 successful_moves=45
+```
+
+Turbo 固定种子 fuzz 双遍 checksum 为 `6687440984626009241`；上述摘要及完整 sanitizer
+运行均通过。Turbo Linux/官方服务器与平台 A/B 尚未在本 PR 内执行，不能据此宣称胜率、
+先手比例或最终参赛候选资格；主线程应在本地回归后单独进行服务器构建、逐回合 cost/P50
+和受控对手 A/B，并保留宏 0/PR-13 作为回滚路径。

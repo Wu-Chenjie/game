@@ -204,8 +204,9 @@ HotTiming measure_hot_stages(const GameInput& input,
     HotTiming timing;
     g_state = initial_state;
 
-#if GOLDRUSH_FAST_PLANNER
-    // The fast planner intentionally has no Model/path/joint stages.  Replay
+#if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
+    // The bounded direct planners intentionally have no Model/path/joint
+    // stages.  Replay
     // the actual public call from the same state and place its bounded direct
     // planning cost in the model slot; this keeps the output comparison
     // meaningful without pretending that the retired heavy stages ran.
