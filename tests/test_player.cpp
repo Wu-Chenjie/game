@@ -422,7 +422,11 @@ bool fast_public_route_safe(const GameInput& input,
 SimulationStats simulate_public_fast_output(const GameInput& input,
                                             const GameOutput& output,
                                             Simulation& simulation) {
+#if GOLDRUSH_TURBO_PLANNER
+    const Model model = make_model_with_memory(&input, nullptr);
+#else
     const Model model = make_model_with_memory(&input, &g_state);
+#endif
     simulation = make_simulation(model);
     return simulate(model, output.actions, output.k, output.order,
                     simulation);
@@ -534,6 +538,43 @@ bool test_fast_public_safety_and_targeting() {
                "fast target estimate must account for bounded repeated visits") &&
          ok;
 
+    GameInput blocked_gold = blank_input();
+    blocked_gold.my_units[0] = Position{8, 8};
+    blocked_gold.my_units[1] = Position{0, 0};
+    blocked_gold.grid[7][8] = 10;
+    blocked_gold.grid[8][10] = 100;
+    blocked_gold.num_visible_npcs = 3;
+    for (int index = 0; index < 3; ++index) {
+        blocked_gold.visible_npcs[index].id = index + 1;
+        blocked_gold.visible_npcs[index].pos = Position{8, 10};
+    }
+    const GameOutput blocked_gold_output = moveDecision(&blocked_gold);
+    Simulation blocked_gold_simulation{};
+    const SimulationStats blocked_gold_stats = simulate_public_fast_output(
+        blocked_gold, blocked_gold_output, blocked_gold_simulation);
+    ++quality_cases;
+    if (output_is_legal(blocked_gold_output)) {
+        ++quality_legal;
+    }
+    if (!fast_public_route_safe(blocked_gold, blocked_gold_output)) {
+        ++quality_risk_violations;
+    }
+    quality_collected += blocked_gold_stats.collected;
+    quality_moved += blocked_gold_stats.moved_steps;
+    ok = check(blocked_gold_stats.collected >= pickup_amount(10) &&
+                   fast_public_route_safe(blocked_gold, blocked_gold_output),
+               "a high-value NPC-blocked pile must yield to safe visible gold") &&
+         ok;
+#if GOLDRUSH_TURBO_PLANNER
+    TurboTarget blocked_gold_targets[2]{};
+    turbo_find_targets(blocked_gold, blocked_gold_targets);
+    ok = check(blocked_gold_targets[0].valid &&
+                   same_position(blocked_gold_targets[0].position,
+                                 Position{7, 8}),
+               "turbo target scan must exclude a 3-NPC gold cell") &&
+         ok;
+#endif
+
     GameInput shared = blank_input();
     shared.my_units[0] = Position{8, 7};
     shared.my_units[1] = Position{8, 9};
@@ -563,6 +604,24 @@ bool test_fast_public_safety_and_targeting() {
                    shared_stats.collected <= shared.grid[8][8],
                "shared target must provide pickup without duplicate counting") &&
          ok;
+#if GOLDRUSH_TURBO_PLANNER
+    Position shared_visited[2 * S]{};
+    int shared_remaining[2 * S]{};
+    int shared_visited_count = 0;
+    TurboCandidate shared_candidate{};
+    const int first_pickup = static_cast<int>(pickup_amount(100));
+    const int second_pickup =
+        static_cast<int>(pickup_amount(100 - first_pickup));
+    turbo_collect(shared, Position{8, 8}, shared_visited, shared_remaining,
+                  shared_visited_count, shared_candidate);
+    turbo_collect(shared, Position{8, 8}, shared_visited, shared_remaining,
+                  shared_visited_count, shared_candidate);
+    ok = check(shared_visited_count == 1 &&
+                   shared_remaining[0] == 100 - first_pickup - second_pickup &&
+                   shared_candidate.collected == first_pickup + second_pickup,
+               "turbo shared log must retain one pile and apply two legal pickups") &&
+         ok;
+#endif
 
     GameInput blocked_actor = blank_input();
     blocked_actor.my_units[0] = Position{8, 8};
@@ -611,6 +670,41 @@ bool test_fast_public_safety_and_targeting() {
          ok;
     ok = check(quality_collected > 0 && quality_moved > 0,
                "quality corpus must demonstrate immediate pickup and movement") &&
+         ok;
+    return ok;
+}
+#endif
+
+#if GOLDRUSH_TURBO_PLANNER
+bool test_turbo_snapshot_id_mapping() {
+    GameInput input = blank_input();
+    input.my_units[0] = Position{8, 8};
+    input.my_units[1] = Position{8, 9};
+    input.snapshot_valid = 1;
+    for (int index = 0; index < REGION_COUNT; ++index) {
+        input.snapshot.regions[index].id = index + 1;
+    }
+    // Put the strongest right-region record in slot zero and move the weak
+    // center record to slot four. Correct code must use id, not array order.
+    input.snapshot.regions[0].id = 5;
+    input.snapshot.regions[0].gold_remaining = 1000;
+    input.snapshot.regions[0].gold_generated = 1000;
+    input.snapshot.regions[4].id = 1;
+
+    const PersistentState before_state = g_state;
+    const GameOutput output = moveDecision(&input);
+    Simulation simulation{};
+    simulate_public_fast_output(input, output, simulation);
+    bool ok = true;
+    ok = check(output_is_legal(output) && output.vp == 0,
+               "turbo snapshot-id output must be legal with vp=0") &&
+         ok;
+    ok = check(std::memcmp(&g_state, &before_state, sizeof(g_state)) == 0,
+               "turbo snapshot-id decision must not mutate persistent state") &&
+         ok;
+    ok = check(simulation.positions[0].col > input.my_units[0].col &&
+                   simulation.positions[1].col > input.my_units[1].col,
+               "snapshot id=5 must direct both routes toward the right region") &&
          ok;
     return ok;
 }
@@ -899,6 +993,44 @@ bool test_legality_determinism_and_fallback() {
          ok;
     return ok;
 }
+
+#if GOLDRUSH_TURBO_PLANNER
+bool test_turbo_invalid_entrypoints() {
+    bool ok = true;
+    const GameOutput expected = fallback_output();
+
+    auto check_invalid = [&ok](const GameInput* input, const char* label) {
+        const PersistentState before_state = g_state;
+        const GameOutput first = moveDecision(input);
+        const GameOutput second = moveDecision(input);
+        ok = check(output_is_legal(first) && output_equal(first, second), label) &&
+             ok;
+        ok = check(output_equal(first, fallback_output()) && first.vp == 0,
+                   "turbo invalid input must use the fixed vp=0 fallback") &&
+             ok;
+        ok = check(std::memcmp(&g_state, &before_state, sizeof(g_state)) == 0,
+                   "turbo invalid input must not mutate persistent state") &&
+             ok;
+    };
+
+    check_invalid(nullptr, "turbo nullptr input must be legal and deterministic");
+
+    GameInput out_of_bounds = blank_input();
+    out_of_bounds.my_units[0] = Position{-1, 0};
+    check_invalid(&out_of_bounds,
+                  "turbo out-of-bounds units must be legal and deterministic");
+
+    GameInput overlap = blank_input();
+    overlap.my_units[1] = overlap.my_units[0];
+    check_invalid(&overlap,
+                  "turbo overlapping units must be legal and deterministic");
+
+    ok = check(output_is_legal(expected) && expected.vp == 0,
+               "the fixed fallback used by turbo invalid tests must be legal") &&
+         ok;
+    return ok;
+}
+#endif
 
 [[maybe_unused]] bool test_invalid_input_is_state_neutral_and_extremes_are_safe() {
     reset_persistent_state(g_state);
@@ -1790,6 +1922,9 @@ int main() {
 #if GOLDRUSH_FAST_PLANNER || GOLDRUSH_TURBO_PLANNER
     ok = test_fast_public_safety_and_targeting() && ok;
 #endif
+#if GOLDRUSH_TURBO_PLANNER
+    ok = test_turbo_snapshot_id_mapping() && ok;
+#endif
     ok = test_full_tie_prefers_successful_movement() && ok;
     ok = test_collision_then_continue() && ok;
     ok = test_order_frees_square() && ok;
@@ -1802,6 +1937,9 @@ int main() {
     ok = test_old_enemy_memory_is_soft_and_decays() && ok;
 #endif
     ok = test_legality_determinism_and_fallback() && ok;
+#if GOLDRUSH_TURBO_PLANNER
+    ok = test_turbo_invalid_entrypoints() && ok;
+#endif
 #if !GOLDRUSH_TURBO_PLANNER
     ok = test_invalid_input_is_state_neutral_and_extremes_are_safe() && ok;
     ok = test_wall_memory_and_fog_timestamp() && ok;

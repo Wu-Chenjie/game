@@ -2456,7 +2456,8 @@ void turbo_find_targets(const GameInput& input, TurboTarget targets[2]) {
     for (int row = 0; row < GRID_SIZE; ++row) {
         for (int col = 0; col < GRID_SIZE; ++col) {
             const int amount = input.grid[row][col];
-            if (amount <= 0 || turbo_visible_enemy_at(input, row, col)) {
+            if (amount <= 0 || turbo_visible_enemy_at(input, row, col) ||
+                turbo_visible_npc_count(input, row, col) >= 3) {
                 continue;
             }
             for (int actor = 0; actor < 2; ++actor) {
@@ -2537,6 +2538,12 @@ int turbo_snapshot_region(const GameInput& input) {
     long long best_score = std::numeric_limits<long long>::min();
     for (int index = 0; index < REGION_COUNT; ++index) {
         const RegionStat& stat = input.snapshot.regions[index];
+        int region = stat.id;
+        if (region >= 1 && region <= REGION_COUNT) {
+            --region;
+        } else {
+            region = index;
+        }
         const long long score =
             static_cast<long long>(stat.gold_remaining) * 8LL +
             (static_cast<long long>(stat.gold_generated) -
@@ -2545,7 +2552,7 @@ int turbo_snapshot_region(const GameInput& input) {
             static_cast<long long>(stat.occupants) * 3LL;
         if (score > best_score) {
             best_score = score;
-            best_region = index;
+            best_region = region;
         }
     }
     return best_region;

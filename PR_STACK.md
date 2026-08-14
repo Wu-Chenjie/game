@@ -653,7 +653,7 @@ Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr14-stateless-turbo`�
 完全无状态路径：不调用 `observe_input`、`make_model_with_memory`、
 `generate_actor_paths`、`evaluate_candidate`、`choose_vision_purchase`，不读写
 `g_state`，不堆分配、不计时、不随机、不 IO/网络，`vp=0`。它单次扫描当前输入网格
-同时选两个角色的六步内金币目标，按有限重复拾金估值决定分割点，使用固定数组和共享
+同时选两个角色的六步内金币目标，排除当前可见 3+ NPC/敌人占据的目标，按有限重复拾金估值决定分割点，使用固定数组和共享
 访问日志做一条贪心路线；目标缺失时按输入快照或分散 waypoint 探索。每次移动检查
 边界、已知墙/炸弹、可见敌人、3+ NPC 和队友占位，未知雾格允许探索。
 
@@ -667,7 +667,9 @@ Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr14-stateless-turbo`�
 - `make turbo-benchmark` 使用相同 `384/64` 输入族连续三次，三次总 P90 均 `<=2000 ns`、
   P99 均 `<=3500 ns`，checksum 稳定，`illegal_outputs=0`、`hot_mismatches=0`；
 - `QUALITY_SUMMARY` 必须统计合法率、已知风险违规、即时模拟拾金/移动，并覆盖五类
-  风险、远大堆胜过近六金、actor0 封锁时 actor1 采金和共享目标不重复计收益；
+  风险、远大堆胜过近六金、NPC 阻塞高价值目标时选择安全金币、actor0 封锁时 actor1
+  采金和共享目标不重复计收益；专项单测覆盖 snapshot `RegionStat.id` 重排及
+  nullptr/越界/重叠单位的合法确定性 fallback；
 - 仅在主线程重新审查及服务器/受控平台 A/B 后决定是否进入下一依赖栈；不据本地
   benchmark 或质量语料宣称平台胜率提升，默认宏 0/PR-13 始终可回滚。
 
@@ -676,15 +678,15 @@ Luna 本地实现与证据：分支 `codex/pr-14-stateless-turbo`，HEAD/提交�
 Turbo 质量摘要为：
 
 ```text
-QUALITY_SUMMARY cases=8 legal=8 known_risk_violations=0 simulated_collected=470 successful_moves=45
+QUALITY_SUMMARY cases=9 legal=9 known_risk_violations=0 simulated_collected=480 successful_moves=51
 ```
 
 最终一阶 Turbo 路径在同一 macOS `384/64` benchmark 的三次原始总摘要为：
 
 ```text
-run1 avg=424 p50=292 p90=834 p95=875 p99=959 max=4916 checksum=18148319124739633229 illegal=0 hot=0
-run2 avg=405 p50=292 p90=792 p95=834 p99=917 max=1042 checksum=18148319124739633229 illegal=0 hot=0
-run3 avg=401 p50=291 p90=792 p95=875 p99=958 max=5625 checksum=18148319124739633229 illegal=0 hot=0
+run1 avg=1041 p50=875 p90=1958 p95=2125 p99=2334 max=2542 checksum=18148319124739633229 illegal=0 hot=0
+run2 avg=760 p50=667 p90=1417 p95=1459 p99=1625 max=1709 checksum=18148319124739633229 illegal=0 hot=0
+run3 avg=605 p50=541 p90=1125 p95=1208 p99=1333 max=1417 checksum=18148319124739633229 illegal=0 hot=0
 ```
 
 Turbo fuzz 双遍 checksum 为 `6687440984626009241`。以上仅为 Luna worktree 的本地
