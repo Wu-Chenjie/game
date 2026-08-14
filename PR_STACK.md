@@ -856,3 +856,32 @@ PR14 对照为 `10/18`，但 PR15 在合法 vp=0 输入上已通过逐输入严�
 残余风险。
 
 本栈默认宏仍关闭，尚未决定默认启用；PR15 已完成主线程审核但尚未发布。
+
+## PR-17 `codex/pr-17-sim-release`（模拟赛发布冻结）
+
+基础：PR-15 主线程验收合入提交 `ea1821485bddf3cf69ce8593a03785de905e6a4f`。
+
+Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr17-sim-release`；文件所有权
+仅限 `player.cpp`、`Makefile`、`README.md`、`STRATEGY.md`、`BENCHMARK.md`、
+`PR_STACK.md`。不得修改 `game_api.h`、`tests/**`，不得连接平台、push、创建或合并
+PR。PR-16 热路径实验已拒绝，不得带入本栈。
+
+### 发布边界
+
+- 普通 `make`/`make final-check` 的 `player.so` 默认是 PR-15 Turbo：
+  `GOLDRUSH_TURBO_PLANNER=1`、`GOLDRUSH_FAST_PLANNER=0`；Turbo 保持 `vp=0`、无
+  持久状态、既有动作/安全/评分/常量/输出不变。
+- `turbo-*` 显式传 Turbo=1/Fast=0；`fast-*` 显式传 Turbo=0/Fast=1；新增
+  `legacy-*` 显式传 Turbo=0/Fast=0。唯一 `moveDecision` 与 16 MiB 门禁继续有效。
+- `macro-check` 验证默认、显式 Turbo、legacy、Fast 成功，Fast+Turbo 冲突及非法宏
+  值失败；`default-turbo-equivalence` 验证普通 `player.so` 与无宏/显式 Turbo 产物
+  checksum 完全一致。
+
+### 冻结证据与验收
+
+PR-15 已验收固定平台矩阵为 6 对手×3 地图×2 轮、共 `9/18`；9,000 回合
+`cost/order` 一致 `8957/9000`。该证据用于冻结版本说明，不构成新胜率证据；默认
+Turbo 是发布决策。主线程必须重新检查真实 worktree、base/merge-base、clean、完整
+diff、越界文件和 `git diff --check`，并运行 `make final-check`、`make turbo-final-check`、
+`make fast-final-check`、`make legacy-final-check`（时间不足时至少前三者并补充 legacy
+严格编译/单测/fuzz/sanitizer 证据）。

@@ -630,3 +630,26 @@ P90，虽较 PR14 略低，仍抢不过 player224/151 以及多数 player300 回
 benchmark 未反映的固定/调用开销；真实地图随机性和局间样本仍是残余风险。
 
 PR15 已完成主线程审核但尚未发布；默认宏仍关闭，尚未决定默认启用。
+
+## PR-17 模拟赛发布冻结
+
+PR-17 只做发布默认值、构建矩阵和说明，不改变 PR-15 Turbo 的目标评分、动作、
+安全逻辑、常量或输出。源码未显式传宏时 Turbo 默认值为 `1`；普通 `make`、
+`make final-check` 通过 Makefile 显式构建 `Turbo=1/Fast=0` 的 `player.so`。
+Turbo 是无持久状态路径，固定 `vp=0`。Fast 命令显式传
+`-DGOLDRUSH_TURBO_PLANNER=0 -DGOLDRUSH_FAST_PLANNER=1`，legacy 命令显式传
+`-DGOLDRUSH_TURBO_PLANNER=0 -DGOLDRUSH_FAST_PLANNER=0`；两宏同时为 1 和非法值
+均必须编译失败。可验证目标为：
+
+```sh
+make final-check          # 发布默认 Turbo，产出 player.so
+make turbo-final-check    # 显式 Turbo
+make fast-final-check     # 显式 Fast
+make legacy-final-check   # 显式 legacy
+make macro-check          # 默认/显式四路及冲突/非法宏矩阵
+```
+
+PR-15 已验收固定矩阵为 6 个对手、3 张地图、18 局，战绩 `9/18`；9,000 回合
+`cost/order` 一致 `8957/9000`。该矩阵是冻结版本的已知平台证据，不是新增胜率
+证据；默认 Turbo 是发布决策。提交只需要生成的 `player.so`，命令中不得写凭据、
+服务器 IP 或 token。PR-16 热路径实验拒绝，未进入发布构建。
