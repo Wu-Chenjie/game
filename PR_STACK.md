@@ -561,3 +561,78 @@ Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr12-equivalent-speed`
 持久状态都可能发生数据竞争；PR-12 未引入线程安全机制，也未增加局面跨局污染。
 平台真实先后手/地图分布仍可能与本地 benchmark 不同，需由主线程按既有平台门禁
 复核；PR-12 本身不提交新的实战策略。
+
+## PR-13 `codex/pr-13-ultrafast-planner`（待主线程审核）
+
+基础：PR-12 主线程验收合入提交
+`47b58fbdd80b6dfec3f2108311d730110fbaf41e`。
+
+Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr13-ultrafast-planner`。
+
+文件所有权仅限 `player.cpp`、`tests/test_player.cpp`、`tests/benchmark_player.cpp`、
+`Makefile`、`BENCHMARK.md` 和 `PR_STACK.md`；不得修改 `game_api.h` 或其他文件，
+不得连接赛事服务器，不得 push、创建或合并远端 PR。
+
+设计边界：新增严格 `GOLDRUSH_FAST_PLANNER=0/1` 编译开关，默认 `0` 保留 PR-12
+完整规划器作为回滚路径；`1` 走不构建 Model/路径束/联合候选的固定小数组直连规划器。
+直连规划器让两个角色独立选择金币/探索目标，不做事前目标去重；目标估值按到达
+Manhattan 距离后的余步，以固定离开/返回两步一访，至多重复应用 `pickup_amount`
+并递减剩余量。随后枚举 7 个分割点与 2 个执行顺序，每个候选最多 6 步，固定评分和
+tie-break；已知墙、炸弹、可见敌人、三个
+以上 NPC、队友占位均不得主动进入，无目标仍必须产生确定性探索动作。保留单一
+`moveDecision` ABI、原视野购买/预算与跨局重置语义。
+
+主线程审核门禁：
+
+- 检查真实 worktree、branch、HEAD、精确基础提交、merge-base、clean 状态、完整 diff
+  和越界文件；
+- 独立运行 `git diff --check`、默认 `make final-check`、`make fast-final-check`；
+- fast `make fast-benchmark` 使用同一 `384/64` 口径连续三次，三次总 P90 均不得超过
+  12,000 ns、P99 均不得超过 20,000 ns，且 checksum 稳定、illegal/hot mismatch 为零；
+- 复核 fast 单测、双遍 10,000 输入 fuzz、ASAN+UBSAN、默认宏 0 回归和 ABI；
+- fast 公共入口测试直接追踪墙/炸弹/敌人/3+ NPC/队友五类风险，验证实际金币拾取
+  严格超过近处 6 金小堆上限，
+  并覆盖 actor0 不可达而 actor1 可达同一金币；
+- 在主线程服务器/平台 A/B 中仅作为实验候选；不设为默认、不宣称总胜率提升；如实战
+  收益或安全性不足，仅回滚 PR-13，不影响 PR-12 回滚路径。
+
+Luna 本地修正结果：分支 `codex/pr-13-ultrafast-planner`，父提交为
+`b2a67cd5b302b4596bcf505c1aaee3972c3c3dfc`，实际
+修改文件为 `player.cpp`、`tests/test_player.cpp`、`tests/benchmark_player.cpp`、
+`Makefile`、`BENCHMARK.md`、`PR_STACK.md`，未触及 `game_api.h` 或其他范围外文件。
+默认宏 0 与 fast 宏 1 的完整门禁均通过。fast 连续三次原始总摘要为：
+
+```text
+run1 avg=3436 p50=3167 p90=5916 p95=6208 p99=6917 max=82792 checksum=14644239313100291992 illegal=0 hot=0
+run2 avg=2273 p50=1833 p90=3209 p95=3375 p99=3958 max=33083 checksum=14644239313100291992 illegal=0 hot=0
+run3 avg=2285 p50=1833 p90=3250 p95=3458 p99=4250 max=31375 checksum=14644239313100291992 illegal=0 hot=0
+```
+
+fast fuzz 双遍 checksum 为 `15318515965758964936`，fast benchmark checksum 为
+`14644239313100291992`；
+fast 产物大小为 33,968 字节，导出唯一 `moveDecision`。上述是 Luna worktree 证据；
+主线程服务器与平台 A/B 结果见下节，PR-13 仍不能作为最终参赛候选。
+
+### PR-13 主线程官方服务器与平台 A/B 结果
+
+官方服务器 GCC 14.3.1 三次 fast SUMMARY：P90 为 `6960/4770/4760 ns`，P99 为
+`7860/5620/5590 ns`；三次 checksum 均为 `14644239313100291992`，且
+`illegal_outputs=0`、`hot_mismatches=0`。Linux x86-64 ELF 大小为 20,560 字节，
+仅导出唯一 `moveDecision`，SHA-256：
+`60298a35b46bfa4b3dac821f2deeb3b5cd8dbe9e42219b5a1679170b3e1b9ca1`。
+
+固定同批 6 对手 × 3 地图的 18 局平台 A/B，game ID `295060`--`295077`：
+
+- PR10 基线：`4/18`；PR13 Fast：`3/18`；PR13 Fast 分地图为
+  `m1=1/6`、`m2=1/6`、`m3=1/6`；三胜仅来自 `player270/Alpha牛` 的三张地图，
+  其余 15 局负。
+- 我方平台 P50 为 `4340--4750 ns`，P90 为 `6000--6430 ns`。
+- 9,000 个逐回合样本中，我方 cost 更低 1,524 轮，实际先手 1,529 轮，二者一致
+  `8995/9000`；逐回合 cost 几乎精确决定先后手，整局 P90 只是粗代理。
+- 对 Alpha 牛三局，我方先手 `446/424/379` 轮并全胜；对 player300，尽管我方 P90
+  更低，但对方 P50 为 `1810--2060 ns`，我方先手仅 `91/95/79` 轮并全负；其余
+  对手我方先手极少或为 0。
+
+主线程结论：PR13 Fast 是延迟/先手机制证据和可回滚实验路径，不支持总胜率提升，
+不设为默认，也不作为最终参赛候选。后续应优化 P50/逐回合 cost，并恢复策略质量后
+再进行受控 A/B；默认保留宏 0 的 PR12 完整规划器。
