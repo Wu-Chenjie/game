@@ -7,6 +7,7 @@
 //
 // 编译: make -> 生成 player.so
 #include <cstring>
+#include <limits>
 
 #include "game_api.h"
 
@@ -14,8 +15,20 @@
 #define GOLDRUSH_FAST_PLANNER 0
 #endif
 
+#ifndef GOLDRUSH_TURBO_PLANNER
+#define GOLDRUSH_TURBO_PLANNER 0
+#endif
+
 #if GOLDRUSH_FAST_PLANNER != 0 && GOLDRUSH_FAST_PLANNER != 1
 #error "GOLDRUSH_FAST_PLANNER must be exactly 0 or 1"
+#endif
+
+#if GOLDRUSH_TURBO_PLANNER != 0 && GOLDRUSH_TURBO_PLANNER != 1
+#error "GOLDRUSH_TURBO_PLANNER must be exactly 0 or 1"
+#endif
+
+#if GOLDRUSH_FAST_PLANNER && GOLDRUSH_TURBO_PLANNER
+#error "GOLDRUSH_FAST_PLANNER and GOLDRUSH_TURBO_PLANNER are mutually exclusive"
 #endif
 
 namespace {
@@ -318,8 +331,8 @@ bool vision_purchase_affordable(const PersistentState& state,
     return held_gold >= cost && state.vision_spent <= VISION_MATCH_BUDGET - cost;
 }
 
-int choose_vision_purchase(const GameInput* input,
-                           const PersistentState& state) {
+[[maybe_unused]] int choose_vision_purchase(const GameInput* input,
+                                            const PersistentState& state) {
     if (input == nullptr || !state.initialized ||
         !in_bounds(input->my_units[0].row, input->my_units[0].col) ||
         !in_bounds(input->my_units[1].row, input->my_units[1].col) ||
@@ -669,7 +682,7 @@ void mark_seen_free(PersistentState& state, const int row, const int col,
     }
 }
 
-void observe_input(const GameInput* input) {
+[[maybe_unused]] void observe_input(const GameInput* input) {
     if (input == nullptr) {
         return;
     }
@@ -2358,13 +2371,372 @@ bool fast_candidate_better(const FastCandidate& candidate,
     return output;
 }
 
-GameOutput plan(const GameInput* input) {
+#if GOLDRUSH_TURBO_PLANNER
+
+// Turbo is deliberately a separate, stateless entry path.  Do not add a
+// PersistentState/Model argument here: the absence of such an argument makes
+// accidental cross-round state use easy to audit.  All arrays below are fixed
+// size and live on the caller's stack.
+struct TurboTarget {
+    Position position;
+    long long value;
+    bool valid;
+};
+
+struct TurboCandidate {
+    int actions[S];
+    int k;
+    int order;
+    long long collected;
+    int moved;
+    int target_progress;
+};
+
+int turbo_visible_npc_count(const GameInput& input, const int row,
+                            const int col) {
+    int count = 0;
+    const int limit = clamp_int(input.num_visible_npcs, 0, MAX_NPCS);
+    for (int index = 0; index < limit; ++index) {
+        if (input.visible_npcs[index].pos.row == row &&
+            input.visible_npcs[index].pos.col == col) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool turbo_visible_enemy_at(const GameInput& input, const int row,
+                            const int col) {
+    return (input.visible_enemies[0].row == row &&
+            input.visible_enemies[0].col == col) ||
+           (input.visible_enemies[1].row == row &&
+            input.visible_enemies[1].col == col);
+}
+
+bool turbo_destination_safe(const GameInput& input, const Position& target,
+                            const Position positions[2], const int actor) {
+    if (!in_bounds(target.row, target.col) ||
+        same_position(target, positions[1 - actor])) {
+        return false;
+    }
+    const int cell = input.grid[target.row][target.col];
+    if (cell == TERRAIN_WALL || cell == -3 ||
+        turbo_visible_enemy_at(input, target.row, target.col) ||
+        turbo_visible_npc_count(input, target.row, target.col) >= 3) {
+        return false;
+    }
+    return true;
+}
+
+long long turbo_collection_estimate(const int amount, const int distance) {
+    if (amount <= 0 || distance > S) {
+        return 0;
+    }
+    // A first visit consumes the approach distance.  Each later visit needs a
+    // bounded leave/return pair.  This favors a larger pile over a nearby
+    // six-coin pile without a path search or unbounded arithmetic.
+    const int visits = distance > 0 ? 1 + (S - distance) / 2 : S / 2;
+    int remaining = amount;
+    long long collected = 0;
+    for (int visit = 0; visit < visits && remaining > 0; ++visit) {
+        const int pickup = static_cast<int>(pickup_amount(remaining));
+        collected += pickup;
+        remaining -= pickup;
+    }
+    return collected;
+}
+
+void turbo_find_targets(const GameInput& input, TurboTarget targets[2]) {
+    targets[0] = TurboTarget{input.my_units[0], 0, false};
+    targets[1] = TurboTarget{input.my_units[1], 0, false};
+
+    // One row-major scan updates both roles.  Risky target cells are not
+    // selected when visibly occupied by an enemy; the full route check below
+    // still protects every intermediate destination and NPC pile-up.
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            const int amount = input.grid[row][col];
+            if (amount <= 0 || turbo_visible_enemy_at(input, row, col) ||
+                turbo_visible_npc_count(input, row, col) >= 3) {
+                continue;
+            }
+            for (int actor = 0; actor < 2; ++actor) {
+                const Position origin = input.my_units[actor];
+                const int distance = absolute_difference(origin.row, row) +
+                                     absolute_difference(origin.col, col);
+                if (distance > S) {
+                    continue;
+                }
+                const long long score =
+                    turbo_collection_estimate(amount, distance) * 1000LL -
+                    distance * 17LL;
+                TurboTarget& best = targets[actor];
+                if (!best.valid || score > best.value ||
+                    (score == best.value &&
+                     (row < best.position.row ||
+                      (row == best.position.row && col < best.position.col)))) {
+                    best.position = Position{row, col};
+                    best.value = score;
+                    best.valid = true;
+                }
+            }
+        }
+    }
+}
+
+int turbo_append_action(int actions[4], int& count, const int action) {
+    if (action < 0 || action >= ACTION_COUNT) {
+        return count;
+    }
+    for (int index = 0; index < count; ++index) {
+        if (actions[index] == action) {
+            return count;
+        }
+    }
+    actions[count++] = action;
+    return count;
+}
+
+int turbo_action_towards(const GameInput& input, const Position& current,
+                         const Position& target, const int actor,
+                         const int local_step,
+                         const Position positions[2]) {
+    int preferred[4]{};
+    int count = 0;
+    const int row_delta = target.row - current.row;
+    const int col_delta = target.col - current.col;
+    const bool row_first = ((actor + local_step) & 1) == 0;
+    const int row_action = row_delta < 0 ? 0 : (row_delta > 0 ? 1 : -1);
+    const int col_action = col_delta < 0 ? 2 : (col_delta > 0 ? 3 : -1);
+    if (row_first) {
+        turbo_append_action(preferred, count, row_action);
+        turbo_append_action(preferred, count, col_action);
+    } else {
+        turbo_append_action(preferred, count, col_action);
+        turbo_append_action(preferred, count, row_action);
+    }
+    turbo_append_action(preferred, count, 0);
+    turbo_append_action(preferred, count, 1);
+    turbo_append_action(preferred, count, 2);
+    turbo_append_action(preferred, count, 3);
+    for (int index = 0; index < count; ++index) {
+        const int action = preferred[index];
+        const Position next{current.row + DR[action],
+                            current.col + DC[action]};
+        if (turbo_destination_safe(input, next, positions, actor)) {
+            return action;
+        }
+    }
+    return 4;
+}
+
+int turbo_snapshot_region(const GameInput& input) {
+    if (input.snapshot_valid == 0) {
+        return -1;
+    }
+    int best_region = 0;
+    long long best_score = std::numeric_limits<long long>::min();
+    for (int index = 0; index < REGION_COUNT; ++index) {
+        const RegionStat& stat = input.snapshot.regions[index];
+        int region = stat.id;
+        if (region >= 1 && region <= REGION_COUNT) {
+            --region;
+        } else {
+            region = index;
+        }
+        const long long score =
+            static_cast<long long>(stat.gold_remaining) * 8LL +
+            (static_cast<long long>(stat.gold_generated) -
+             static_cast<long long>(stat.gold_collected)) *
+                2LL -
+            static_cast<long long>(stat.occupants) * 3LL;
+        if (score > best_score) {
+            best_score = score;
+            best_region = region;
+        }
+    }
+    return best_region;
+}
+
+Position turbo_waypoint(const GameInput& input, const int actor) {
+    int region = turbo_snapshot_region(input);
+    if (region < 0) {
+        // Spread the two roles over different perimeter lanes.  The phase is
+        // input-only and deterministic, so no history is needed to explore.
+        const int phase = (clamp_int(input.round, 0, VISION_LAST_ROUND) / 32 +
+                           actor) & 3;
+        region = phase + 1;  // top, left, bottom, right
+    }
+    static constexpr Position WAYPOINTS[REGION_COUNT][2] = {
+        {{8, 7}, {8, 9}},   // center
+        {{2, 7}, {2, 9}},   // top
+        {{7, 2}, {9, 2}},   // left
+        {{14, 7}, {14, 9}}, // bottom
+        {{7, 14}, {9, 14}}, // right
+    };
+    if (region < 0 || region >= REGION_COUNT) {
+        region = REGION_CENTER;
+    }
+    return WAYPOINTS[region][actor];
+}
+
+void turbo_collect(const GameInput& input, const Position& position,
+                   Position visited[2 * S], int remaining[2 * S],
+                   int& visited_count, TurboCandidate& candidate) {
+    const int cell = input.grid[position.row][position.col];
+    if (cell <= 0) {
+        return;
+    }
+    int found = -1;
+    for (int index = 0; index < visited_count; ++index) {
+        if (same_position(visited[index], position)) {
+            found = index;
+            break;
+        }
+    }
+    if (found < 0 && visited_count < 2 * S) {
+        found = visited_count++;
+        visited[found] = position;
+        remaining[found] = cell;
+    }
+    if (found >= 0 && remaining[found] > 0) {
+        const int pickup = static_cast<int>(pickup_amount(remaining[found]));
+        candidate.collected += pickup;
+        remaining[found] -= pickup;
+    }
+}
+
+void turbo_build_candidate(const GameInput& input,
+                           const TurboTarget targets[2], const int k,
+                           const int order, TurboCandidate& candidate) {
+    candidate = TurboCandidate{};
+    candidate.k = k;
+    candidate.order = order;
+    for (int index = 0; index < S; ++index) {
+        candidate.actions[index] = 4;
+    }
+
+    Position positions[2] = {input.my_units[0], input.my_units[1]};
+    Position visited[2 * S]{};
+    int remaining[2 * S]{};
+    int visited_count = 0;
+    const int lengths[2] = {k, S - k};
+    const int actors[2] = {order, 1 - order};
+    for (int sequence = 0; sequence < 2; ++sequence) {
+        const int actor = actors[sequence];
+        const Position target = targets[actor].valid
+                                    ? targets[actor].position
+                                    : turbo_waypoint(input, actor);
+        const int initial_distance =
+            absolute_difference(positions[actor].row, target.row) +
+            absolute_difference(positions[actor].col, target.col);
+        for (int local_step = 0; local_step < lengths[actor]; ++local_step) {
+            const int action = turbo_action_towards(
+                input, positions[actor], target, actor, local_step, positions);
+            const int output_index = actor == 0 ? local_step : k + local_step;
+            candidate.actions[output_index] = action;
+            if (action != 4) {
+                const Position next{positions[actor].row + DR[action],
+                                    positions[actor].col + DC[action]};
+                // turbo_action_towards only returns a checked destination;
+                // avoid repeating the same bounded hazard scan here.
+                positions[actor] = next;
+                ++candidate.moved;
+                turbo_collect(input, positions[actor], visited, remaining,
+                              visited_count, candidate);
+            }
+        }
+        const int final_distance =
+            absolute_difference(positions[actor].row, target.row) +
+            absolute_difference(positions[actor].col, target.col);
+        candidate.target_progress += initial_distance - final_distance;
+    }
+}
+
+bool turbo_candidate_better(const TurboCandidate& candidate,
+                            const TurboCandidate& best, const bool found) {
+    if (!found) {
+        return true;
+    }
+    if (candidate.collected != best.collected) {
+        return candidate.collected > best.collected;
+    }
+    if (candidate.moved != best.moved) {
+        return candidate.moved > best.moved;
+    }
+    if (candidate.target_progress != best.target_progress) {
+        return candidate.target_progress > best.target_progress;
+    }
+    const int candidate_balance = candidate.k > 3 ? candidate.k - 3 : 3 - candidate.k;
+    const int best_balance = best.k > 3 ? best.k - 3 : 3 - best.k;
+    if (candidate_balance != best_balance) {
+        return candidate_balance < best_balance;
+    }
+    if (candidate.order != best.order) {
+        return candidate.order < best.order;
+    }
+    return lexicographically_less(candidate.actions, best.actions);
+}
+
+GameOutput turbo_plan_stateless(const GameInput* input) {
+    if (!valid_unit_layout(input)) {
+        return fallback_output();
+    }
+
+    TurboTarget targets[2]{};
+    turbo_find_targets(*input, targets);
+    TurboCandidate best{};
+    bool found = false;
+    int k = 3;
+    if (targets[0].valid && !targets[1].valid) {
+        k = S;
+    } else if (!targets[0].valid && targets[1].valid) {
+        k = 0;
+    } else if (targets[0].valid && targets[1].valid) {
+        // Keep both roles active for comparable opportunities.  A clear
+        // value lead gets the full six-step route, matching the economic
+        // preference used by the bounded candidate scorer.
+        if (targets[0].value > targets[1].value * 2LL) {
+            k = S;
+        } else if (targets[1].value > targets[0].value * 2LL) {
+            k = 0;
+        }
+    }
+    // A single deterministic order keeps the direct path below the strict
+    // per-turn latency gate.  When only one actor has a target, let that
+    // actor execute first; otherwise actor0 is the stable tie-break.
+    const int order = k == S ? 0 : (k == 0 ? 1 : 0);
+    TurboCandidate candidate{};
+    turbo_build_candidate(*input, targets, k, order, candidate);
+    if (turbo_candidate_better(candidate, best, found)) {
+        best = candidate;
+        found = true;
+    }
+    if (!found) {
+        return fallback_output();
+    }
+    GameOutput output{};
+    for (int index = 0; index < S; ++index) {
+        output.actions[index] = best.actions[index];
+    }
+    output.k = best.k;
+    output.order = best.order;
+    output.vp = 0;
+    return output;
+}
+
+#endif
+
+[[maybe_unused]] GameOutput plan(const GameInput* input) {
     // Reject an invalid unit layout before any persistent observation.  In
     // particular, do not feed arbitrary coordinates to reset heuristics or
     // let a malformed host call corrupt the next valid round's memory.
     if (!valid_unit_layout(input)) {
         return fallback_output();
     }
+#if GOLDRUSH_TURBO_PLANNER
+    return turbo_plan_stateless(input);
+#else
     observe_input(input);
 #if GOLDRUSH_FAST_PLANNER
     return fast_plan_after_observe(input);
@@ -2423,11 +2795,15 @@ GameOutput plan(const GameInput* input) {
     output.vp = 0;
     return output;
 #endif
+#endif
 }
 
 }  // namespace
 
 extern "C" GameOutput moveDecision(const GameInput* input) {
+#if GOLDRUSH_TURBO_PLANNER
+    return turbo_plan_stateless(input);
+#else
     try {
         GameOutput output = plan(input);
         if (!valid_unit_layout(input)) {
@@ -2452,4 +2828,5 @@ extern "C" GameOutput moveDecision(const GameInput* input) {
     } catch (...) {
         return fallback_output();
     }
+#endif
 }

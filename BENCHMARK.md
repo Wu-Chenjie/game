@@ -446,3 +446,104 @@ PR13 Fast 的三场胜利全部来自 `player270/Alpha牛`，即 Alpha 牛的三
 结论：PR13 Fast 保留为可回滚的延迟/先后手机制实验路径，默认仍使用宏 0 的 PR12
 完整规划器，不能作为最终参赛候选。后续优化目标应从整局 P90 转向 P50/逐回合 cost，
 同时恢复和验证策略质量，再进行受控平台 A/B。
+
+## PR-14 无状态 Turbo 规划器（实验，默认关闭）
+
+PR-14 基于 PR-13 已合入提交 `b485e222e8615a39fa12463b64b4721928d684e8`，新增严格
+取值为 `0/1` 的 `GOLDRUSH_TURBO_PLANNER`。默认值为 `0`；当它与
+`GOLDRUSH_FAST_PLANNER=1` 同时启用时，编译会明确失败。宏为 `1` 时，公开
+`moveDecision` 直接进入完全无状态路径：只读取当前 `GameInput`，不调用
+`observe_input`、`make_model_with_memory`、`generate_actor_paths`、
+`evaluate_candidate` 或 `choose_vision_purchase`，不读写 `g_state`，不分配堆内存、
+不计时、不随机、不做 IO/网络访问，且 `vp` 固定为 0。
+
+实现先以一个 row-major 网格扫描同时为两个角色选择六步内可达、且不被当前可见三个以上
+NPC 或可见敌人占据的金币目标；
+金币评分按实际 `pickup_amount` 对有限次重复访问估值，远处大堆因此可胜过近处六金小堆。
+随后根据两个目标的价值决定固定分割点，以一条确定性、固定数组、至多六步的贪心路线
+执行；共享访问日志避免两个角色对同一金币重复计收益。每个动作都会检查边界、已知墙、
+当前炸弹、可见敌人、当前可见三个以上 NPC 以及队友当前占位。没有金币目标时使用
+输入中的快照区域（按 `RegionStat.id` 映射）或分散的固定区域 waypoint；未知雾格仍允许探索。
+算法不声称绕过
+未知雾格的动态风险，也不声称平台胜率提升。
+
+新增 Makefile 入口：
+
+```sh
+make turbo-final-check
+make turbo-benchmark       # 384/64，早/中/晚各 384 个稳态样本
+make turbo-fuzz
+```
+
+`turbo-final-check` 覆盖 Turbo 严格共享库、单测、benchmark、固定种子 10,000 输入
+双遍 fuzz、ASAN+UBSAN、唯一 `moveDecision` ABI 与 16 MiB 体积门禁。Turbo 公共质量
+语料输出 `QUALITY_SUMMARY`，至少统计合法输出、已知风险违规、即时模拟拾金与成功移动，
+并用专项案例覆盖墙/炸弹/可见敌人/3+ NPC/队友五类风险、远大堆优于近六金小堆、
+actor0 被封锁时 actor1 仍采金、共享目标不重复计收益、snapshot 区域 id 重排、以及
+nullptr/越界/重叠单位无效入口的合法确定性 fallback。
+
+同一 macOS 工作站、同一 `384/64` 口径、最终一阶 Turbo 路径连续三次原始摘要如下；
+三次均满足 `P90<=2000 ns`、`P99<=3500 ns`，checksum 稳定，且没有非法输出或热回放
+不一致：
+
+```text
+run1 SUMMARY samples=1152 avg_ns=1041 p50_ns=875 p90_ns=1958 p95_ns=2125 p99_ns=2334 max_ns=2542
+run1 checksum=18148319124739633229 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY samples=1152 avg_ns=760 p50_ns=667 p90_ns=1417 p95_ns=1459 p99_ns=1625 max_ns=1709
+run2 checksum=18148319124739633229 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY samples=1152 avg_ns=605 p50_ns=541 p90_ns=1125 p95_ns=1208 p99_ns=1333 max_ns=1417
+run3 checksum=18148319124739633229 illegal_outputs=0 hot_mismatches=0
+```
+
+Turbo 单测质量摘要为：
+
+```text
+QUALITY_SUMMARY cases=9 legal=9 known_risk_violations=0 simulated_collected=480 successful_moves=51
+```
+
+Turbo 固定种子 fuzz 双遍 checksum 为 `6687440984626009241`；上述摘要及完整 sanitizer
+运行均通过。官方服务器与平台 A/B 结果见下节；本地 benchmark 不单独用于宣称胜率或
+先手比例，宏 0/PR-13 仍保留为回滚路径。
+
+### PR-14 官方服务器与平台 A/B 验收
+
+主线程在官方服务器 GCC 14.3.1 上对 `GOLDRUSH_TURBO_PLANNER=1` 做了三次同口径
+benchmark。三次 SUMMARY 的 P50 为 `460/490/450 ns`，P90 为 `1310/1430/1250 ns`，
+P99 为 `1610/1730/1440 ns`；三次 checksum 均为
+`18148319124739633229`，且每次 `illegal_outputs=0`、`hot_mismatches=0`。对应
+Linux x86-64 ELF 为 15,928 字节，仅导出唯一 `moveDecision`，SHA-256 为
+`3c78426e693e4a1e3e5f67647b1f7dd4a27cf520fe376f0496b7db08f5d20ad0`。
+
+固定同一批 6 个对手、3 张地图的 18 局平台 A/B 结果如下；`296993` 不属于我方本批，
+因此不计入样本：
+
+```text
+game IDs: 296984-296992, 296994-297002
+PR10 baseline: 4/18
+PR13 Fast:     3/18
+PR14 Turbo:    10/18 = 55.6%
+PR14 by map:   m1=3/6, m2=3/6, m3=4/6
+```
+
+按对手统计：
+
+```text
+player270 Alpha牛: 3/3
+player7:           3/3
+player123:         1/3
+player300:         3/3
+player224:         0/3
+player151:         0/3
+```
+
+平台逐局延迟中，我方 P50 为 `990--1280 ns`，P90 为 `1320--1610 ns`。9,000 个逐回合
+样本中，我方 cost 更低 5,133 轮，实际先手 5,163 轮，二者一致 `8969/9000`；这再次
+验证 cost/P50 与先后手高度一致。Alpha 牛三局我方先手均为 `500/500` 并全部获胜；
+player7 三局先手为 `449/445/457` 并全胜；player123 三局先手为 `292/246/318`，
+仅地图3获胜；player300 三局先手为 `492/484/474` 并全胜；player224 与 player151
+几乎全为后手，合计 `0/6`。
+
+结论：在相同固定对手样本中，PR14 Turbo 相对 PR10 与 PR13 Fast 均显示实战收益，达到
+PR14 实战验收，作为下一依赖栈的候选基础；但样本仅 18 局，不能外推正式新地图或总体
+长期胜率，当前仍默认关闭。主要残余风险是无长期地图记忆、零视野购买、绕墙能力较弱，
+以及无法反超约 `0.18--0.28 us` 的极快对手。
