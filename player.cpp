@@ -2450,34 +2450,67 @@ void turbo_find_targets(const GameInput& input, TurboTarget targets[2]) {
     targets[0] = TurboTarget{input.my_units[0], 0, false};
     targets[1] = TurboTarget{input.my_units[1], 0, false};
 
-    // One row-major scan updates both roles.  Risky target cells are not
-    // selected when visibly occupied by an enemy; the full route check below
-    // still protects every intermediate destination and NPC pile-up.
-    for (int row = 0; row < GRID_SIZE; ++row) {
-        for (int col = 0; col < GRID_SIZE; ++col) {
-            const int amount = input.grid[row][col];
-            if (amount <= 0 || turbo_visible_enemy_at(input, row, col) ||
-                turbo_visible_npc_count(input, row, col) >= 3) {
-                continue;
-            }
-            for (int actor = 0; actor < 2; ++actor) {
-                const Position origin = input.my_units[actor];
-                const int distance = absolute_difference(origin.row, row) +
-                                     absolute_difference(origin.col, col);
-                if (distance > S) {
+    // With vp=0, the host only supplies non-fog dynamic cells in the union
+    // of these two radius-2 square views.  Scan exactly that union: the first
+    // rectangle is complete and the second contributes only cells outside
+    // the first, so overlapping views are processed once without a marker
+    // array.  The target comparison is commutative and retains the same
+    // score/row-major tie-break as the retired full-grid scan.
+    const Position first = input.my_units[0];
+    const Position second = input.my_units[1];
+    const int row_begin[2] = {
+        first.row > VIEW_RADIUS ? first.row - VIEW_RADIUS : 0,
+        second.row > VIEW_RADIUS ? second.row - VIEW_RADIUS : 0};
+    const int row_end[2] = {
+        first.row + VIEW_RADIUS < GRID_SIZE
+            ? first.row + VIEW_RADIUS
+            : GRID_SIZE - 1,
+        second.row + VIEW_RADIUS < GRID_SIZE
+            ? second.row + VIEW_RADIUS
+            : GRID_SIZE - 1};
+    const int col_begin[2] = {
+        first.col > VIEW_RADIUS ? first.col - VIEW_RADIUS : 0,
+        second.col > VIEW_RADIUS ? second.col - VIEW_RADIUS : 0};
+    const int col_end[2] = {
+        first.col + VIEW_RADIUS < GRID_SIZE
+            ? first.col + VIEW_RADIUS
+            : GRID_SIZE - 1,
+        second.col + VIEW_RADIUS < GRID_SIZE
+            ? second.col + VIEW_RADIUS
+            : GRID_SIZE - 1};
+
+    for (int view = 0; view < 2; ++view) {
+        for (int row = row_begin[view]; row <= row_end[view]; ++row) {
+            for (int col = col_begin[view]; col <= col_end[view]; ++col) {
+                if (view == 1 && row >= row_begin[0] && row <= row_end[0] &&
+                    col >= col_begin[0] && col <= col_end[0]) {
                     continue;
                 }
-                const long long score =
-                    turbo_collection_estimate(amount, distance) * 1000LL -
-                    distance * 17LL;
-                TurboTarget& best = targets[actor];
-                if (!best.valid || score > best.value ||
-                    (score == best.value &&
-                     (row < best.position.row ||
-                      (row == best.position.row && col < best.position.col)))) {
-                    best.position = Position{row, col};
-                    best.value = score;
-                    best.valid = true;
+                const int amount = input.grid[row][col];
+                if (amount <= 0 || turbo_visible_enemy_at(input, row, col) ||
+                    turbo_visible_npc_count(input, row, col) >= 3) {
+                    continue;
+                }
+                for (int actor = 0; actor < 2; ++actor) {
+                    const Position origin = input.my_units[actor];
+                    const int distance = absolute_difference(origin.row, row) +
+                                         absolute_difference(origin.col, col);
+                    if (distance > S) {
+                        continue;
+                    }
+                    const long long score =
+                        turbo_collection_estimate(amount, distance) * 1000LL -
+                        distance * 17LL;
+                    TurboTarget& best = targets[actor];
+                    if (!best.valid || score > best.value ||
+                        (score == best.value &&
+                         (row < best.position.row ||
+                          (row == best.position.row &&
+                           col < best.position.col)))) {
+                        best.position = Position{row, col};
+                        best.value = score;
+                        best.valid = true;
+                    }
                 }
             }
         }
@@ -2678,13 +2711,8 @@ bool turbo_candidate_better(const TurboCandidate& candidate,
     return lexicographically_less(candidate.actions, best.actions);
 }
 
-GameOutput turbo_plan_stateless(const GameInput* input) {
-    if (!valid_unit_layout(input)) {
-        return fallback_output();
-    }
-
-    TurboTarget targets[2]{};
-    turbo_find_targets(*input, targets);
+GameOutput turbo_plan_from_targets(const GameInput* input,
+                                   const TurboTarget targets[2]) {
     TurboCandidate best{};
     bool found = false;
     int k = 3;
@@ -2723,6 +2751,16 @@ GameOutput turbo_plan_stateless(const GameInput* input) {
     output.order = best.order;
     output.vp = 0;
     return output;
+}
+
+GameOutput turbo_plan_stateless(const GameInput* input) {
+    if (!valid_unit_layout(input)) {
+        return fallback_output();
+    }
+
+    TurboTarget targets[2]{};
+    turbo_find_targets(*input, targets);
+    return turbo_plan_from_targets(input, targets);
 }
 
 #endif

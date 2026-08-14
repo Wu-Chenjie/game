@@ -547,3 +547,86 @@ player7 三局先手为 `449/445/457` 并全胜；player123 三局先手为 `292
 PR14 实战验收，作为下一依赖栈的候选基础；但样本仅 18 局，不能外推正式新地图或总体
 长期胜率，当前仍默认关闭。主要残余风险是无长期地图记忆、零视野购买、绕墙能力较弱，
 以及无法反超约 `0.18--0.28 us` 的极快对手。
+
+## PR-15 Turbo 可见窗口扫描
+
+PR-14 Turbo 的正式 vp=0 输入中，`grid` 的非雾动态格只出现在两个己方角色当前
+半径 2 方形视野的并集。PR-15 将 Turbo 目标发现从 17x17 全盘扫描缩为两个截断矩形
+的并集扫描；重叠格只处理一次，目标评分、行列 tie-break、NPC/敌人过滤与后续路线
+安全检查保持不变。生产路径没有保留全盘参考热路径。
+
+因此，下面的等价承诺只适用于合法 vp=0 宿主输入。合成的“视野外仍有可见金币”输入
+不在等价承诺内；Turbo benchmark 在 Turbo 条件下将历史全盘合成输入归一到合法视野，
+默认/Fast benchmark 不做此归一化。
+
+Turbo 单测包含固定种子 20,000 条合法 vp=0 输入，逐条将两个 TurboTarget 与测试内
+17x17 全盘参考扫描比较，并用参考目标重放给定目标后的规划，比较真实公开
+`GameOutput` 的完整字节；双遍 checksum 必须一致：
+
+```text
+TURBO_WINDOW_EQUIV inputs=20000 passes=2 checksum=15345505160056744096
+```
+
+同一 macOS `384/64` Turbo benchmark 连续三次：
+
+```text
+run1 SUMMARY samples=1152 avg_ns=249 p50_ns=250 p90_ns=375 p95_ns=458 p99_ns=542 max_ns=667
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY samples=1152 avg_ns=225 p50_ns=208 p90_ns=375 p95_ns=417 p99_ns=500 max_ns=625
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY samples=1152 avg_ns=200 p50_ns=167 p90_ns=333 p95_ns=375 p99_ns=459 max_ns=584
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+三次均满足 P50<=350 ns、P90<=900 ns、P99<=1500 ns，且没有非法输出或热回放不一致。
+
+## PR-15 主线程验收、服务器与平台证据
+
+主线程在真实 worktree 完成 branch、HEAD、merge-base、完整 diff、越界文件和 clean 状态
+复核，`git diff --check` 通过。默认 `make final-check`、Fast `make fast-final-check`、
+Turbo `make turbo-final-check` 均通过；Turbo 20,000 条合法 vp=0 等价测试为：
+
+```text
+TURBO_WINDOW_EQUIV inputs=20000 passes=2 checksum=15345505160056744096
+```
+
+主线程本地同一 `384/64` Turbo benchmark 三次原始结果：
+
+```text
+run1 SUMMARY avg_ns=169 p50_ns=166 p90_ns=250 p95_ns=292 p99_ns=375 max_ns=2333
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY avg_ns=157 p50_ns=166 p90_ns=250 p95_ns=292 p99_ns=334 max_ns=417
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY avg_ns=160 p50_ns=125 p90_ns=250 p95_ns=292 p99_ns=334 max_ns=459
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+官方服务器 GCC 14.3.1 三次 Turbo benchmark：
+
+```text
+run1 SUMMARY avg_ns=208 p50_ns=160 p90_ns=380 p95_ns=420 p99_ns=530 max_ns=700
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY avg_ns=205 p50_ns=160 p90_ns=370 p95_ns=420 p99_ns=500 max_ns=680
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY avg_ns=220 p50_ns=160 p90_ns=380 p95_ns=440 p99_ns=530 max_ns=13801
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+Linux x86-64 ELF 为 15,928 bytes，仅导出 `moveDecision`，SHA-256 为
+`e22d3438c0b8b51e026f7e292c2f89880e6244384932f108c88c5fb85332de96`。
+
+固定矩阵为 game `299246-299254`、`299256-299264`，`299255` 不属于本栈。PR15 胜负
+为 `9/18`；地图 1/2/3 均为 `3/6`，对手分解为 player270 `3/3`、player7 `3/3`、
+player123 `3/3`、player224 `0/3`、player151 `0/3`、player300 `0/3`。
+
+9,000 回合聚合：我方 P50/P90=`990/1340 ns`，对手 P50/P90=`950/7670 ns`；我方
+cost 更低 `4243` 轮、实际先手 `4286` 轮，cost/order 一致 `8957/9000`。逐局证据中，
+慢于我方的三组为 `9/9`，快于我方的三组为 `0/9`，支持逐回合 cost 决定顺序；整局 P90
+只能作为代理指标。
+
+PR14 对照为 `10/18`。由于 PR15 在合法 vp=0 输入上与 PR14 逐输入严格等价，本批
+`9/18` 不能单独判定策略质量退化。PR15 平台约为 `0.88--1.14 us` P50、`1.16--1.44 us`
+P90，虽较 PR14 略低，仍抢不过 player224/151 以及多数 player300 回合，说明平台存在
+benchmark 未反映的固定/调用开销；真实地图随机性和局间样本仍是残余风险。
+
+PR15 已完成主线程审核但尚未发布；默认宏仍关闭，尚未决定默认启用。
