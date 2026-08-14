@@ -204,6 +204,21 @@ HotTiming measure_hot_stages(const GameInput& input,
     HotTiming timing;
     g_state = initial_state;
 
+#if GOLDRUSH_FAST_PLANNER
+    // The fast planner intentionally has no Model/path/joint stages.  Replay
+    // the actual public call from the same state and place its bounded direct
+    // planning cost in the model slot; this keeps the output comparison
+    // meaningful without pretending that the retired heavy stages ran.
+    const auto fast_begin = Clock::now();
+    timing.output = moveDecision(&input);
+    const auto fast_end = Clock::now();
+    timing.model_ns = elapsed_ns(fast_begin, fast_end);
+    if (std::memcmp(&timing.output, &expected, sizeof(GameOutput)) != 0) {
+        std::cerr << "fast-stage replay output mismatch\n";
+    }
+    return timing;
+#else
+
     const auto observe_begin = Clock::now();
     observe_input(&input);
     const auto observe_end = Clock::now();
@@ -293,6 +308,7 @@ HotTiming measure_hot_stages(const GameInput& input,
         std::cerr << "hot-stage replay output mismatch\n";
     }
     return timing;
+#endif
 }
 
 void print_distribution(const std::string& prefix, const Distribution& values) {

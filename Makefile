@@ -11,6 +11,7 @@ SRC      = player.cpp
 TEST_TARGET = tests/test_player
 TEST_SRC = tests/test_player.cpp
 TEST_CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror
+FAST_CXXFLAGS = $(TEST_CXXFLAGS) -DGOLDRUSH_FAST_PLANNER=1
 FUZZ_TARGET = tests/fuzz_player
 FUZZ_SRC = tests/fuzz_player.cpp
 BENCHMARK_TARGET = tests/benchmark_player
@@ -18,6 +19,12 @@ BENCHMARK_SRC = tests/benchmark_player.cpp
 SAN_FLAGS = -std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined
 SAN_TEST_TARGET = tests/test_player_san
 SAN_FUZZ_TARGET = tests/fuzz_player_san
+FAST_TARGET = tests/test_player_fast
+FAST_FUZZ_TARGET = tests/fuzz_player_fast
+FAST_BENCHMARK_TARGET = tests/benchmark_player_fast
+FAST_SAN_TEST_TARGET = tests/test_player_fast_san
+FAST_SAN_FUZZ_TARGET = tests/fuzz_player_fast_san
+FAST_TARGET_SO = player_fast.so
 
 all: $(TARGET)
 
@@ -28,8 +35,11 @@ $(TARGET): $(SRC) game_api.h
 
 clean:
 	rm -f $(TARGET) $(TEST_TARGET) $(FUZZ_TARGET) $(BENCHMARK_TARGET) \
-		$(SAN_TEST_TARGET) $(SAN_FUZZ_TARGET)
-	rm -rf $(SAN_TEST_TARGET).dSYM $(SAN_FUZZ_TARGET).dSYM
+		$(SAN_TEST_TARGET) $(SAN_FUZZ_TARGET) $(FAST_TARGET_SO) \
+		$(FAST_TARGET) $(FAST_FUZZ_TARGET) $(FAST_BENCHMARK_TARGET) \
+		$(FAST_SAN_TEST_TARGET) $(FAST_SAN_FUZZ_TARGET)
+	rm -rf $(SAN_TEST_TARGET).dSYM $(SAN_FUZZ_TARGET).dSYM \
+		$(FAST_SAN_TEST_TARGET).dSYM $(FAST_SAN_FUZZ_TARGET).dSYM
 
 $(TEST_TARGET): $(TEST_SRC) $(SRC) game_api.h
 	$(CXX) $(TEST_CXXFLAGS) -I. -o $(TEST_TARGET) $(TEST_SRC)
@@ -65,6 +75,61 @@ sanitize-fuzz: $(SAN_FUZZ_TARGET)
 
 sanitize: sanitize-test sanitize-fuzz
 
+$(FAST_TARGET_SO): $(SRC) game_api.h
+	$(CXX) $(CXXFLAGS) -DGOLDRUSH_FAST_PLANNER=1 -shared -o $(FAST_TARGET_SO) $(SRC)
+
+fast-strict-build: $(FAST_TARGET_SO)
+
+$(FAST_TARGET): $(TEST_SRC) $(SRC) game_api.h
+	$(CXX) $(FAST_CXXFLAGS) -I. -o $(FAST_TARGET) $(TEST_SRC)
+
+fast-test: $(FAST_TARGET)
+	./$(FAST_TARGET)
+
+$(FAST_FUZZ_TARGET): $(FUZZ_SRC) $(SRC) game_api.h
+	$(CXX) $(FAST_CXXFLAGS) -I. -o $(FAST_FUZZ_TARGET) $(FUZZ_SRC)
+
+fast-fuzz: $(FAST_FUZZ_TARGET)
+	./$(FAST_FUZZ_TARGET)
+
+$(FAST_BENCHMARK_TARGET): $(BENCHMARK_SRC) $(SRC) game_api.h
+	$(CXX) $(FAST_CXXFLAGS) -I. -o $(FAST_BENCHMARK_TARGET) $(BENCHMARK_SRC)
+
+fast-benchmark: $(FAST_BENCHMARK_TARGET)
+	./$(FAST_BENCHMARK_TARGET) 384 64
+
+$(FAST_SAN_TEST_TARGET): $(TEST_SRC) $(SRC) game_api.h
+	$(CXX) $(SAN_FLAGS) -DGOLDRUSH_FAST_PLANNER=1 -Wall -Wextra -Werror \
+		-I. -o $(FAST_SAN_TEST_TARGET) $(TEST_SRC)
+
+$(FAST_SAN_FUZZ_TARGET): $(FUZZ_SRC) $(SRC) game_api.h
+	$(CXX) $(SAN_FLAGS) -DGOLDRUSH_FAST_PLANNER=1 -Wall -Wextra -Werror \
+		-I. -o $(FAST_SAN_FUZZ_TARGET) $(FUZZ_SRC)
+
+fast-sanitize-test: $(FAST_SAN_TEST_TARGET)
+	ASAN_OPTIONS=detect_leaks=0 ./$(FAST_SAN_TEST_TARGET)
+
+fast-sanitize-fuzz: $(FAST_SAN_FUZZ_TARGET)
+	ASAN_OPTIONS=detect_leaks=0 ./$(FAST_SAN_FUZZ_TARGET)
+
+fast-sanitize: fast-sanitize-test fast-sanitize-fuzz
+
+fast-release-check: fast-test fast-benchmark fast-fuzz
+
+fast-artifact-check: $(FAST_TARGET_SO)
+	@nm -g $(FAST_TARGET_SO) | awk \
+		'($$NF == "moveDecision" || $$NF == "_moveDecision") && \
+		 $$(NF - 1) == "T" { found += 1 } END { exit found == 1 ? 0 : 1 }'
+	@test "$$(wc -c < $(FAST_TARGET_SO))" -lt 16777216
+	@echo "artifact=$$(pwd)/$(FAST_TARGET_SO) bytes=$$(wc -c < $(FAST_TARGET_SO) | tr -d ' ') abi=moveDecision fast=1"
+
+fast-final-check:
+	$(MAKE) clean
+	$(MAKE) fast-strict-build
+	$(MAKE) fast-release-check
+	$(MAKE) fast-sanitize
+	$(MAKE) fast-artifact-check
+
 check: test
 
 release-check: test benchmark fuzz
@@ -86,4 +151,6 @@ final-check:
 	$(MAKE) artifact-check
 
 .PHONY: all strict-build clean test fuzz benchmark sanitize-test sanitize-fuzz \
-	sanitize check release-check artifact-check final-check
+	sanitize check release-check artifact-check final-check fast-strict-build \
+	fast-test fast-fuzz fast-benchmark fast-sanitize-test fast-sanitize-fuzz \
+	fast-sanitize fast-release-check fast-artifact-check fast-final-check
