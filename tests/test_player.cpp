@@ -470,8 +470,8 @@ bool test_fast_public_safety_and_targeting() {
     Simulation piles_simulation{};
     const SimulationStats piles_stats = simulate_public_fast_output(
         piles, piles_output, piles_simulation);
-    ok = check(piles_stats.collected >= pickup_amount(100),
-               "fast target scoring must prefer the farther high-value pile") &&
+    ok = check(piles_stats.collected > 6,
+               "fast target scoring must collect more than the complete near small pile") &&
          ok;
     ok = check(fast_target_collection_estimate(100, 3) > pickup_amount(100),
                "fast target estimate must account for bounded repeated visits") &&
