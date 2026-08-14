@@ -364,6 +364,140 @@ bool test_bounded_balanced_allocation() {
     return ok;
 }
 
+#if GOLDRUSH_FAST_PLANNER
+bool fast_public_route_safe(const GameInput& input,
+                            const GameOutput& output) {
+    Position positions[2] = {input.my_units[0], input.my_units[1]};
+    const int lengths[2] = {output.k, S - output.k};
+    const int actors[2] = {output.order, 1 - output.order};
+    for (int sequence = 0; sequence < 2; ++sequence) {
+        const int actor = actors[sequence];
+        for (int local_step = 0; local_step < lengths[actor]; ++local_step) {
+            const int index = actor == 0 ? local_step : output.k + local_step;
+            const int action = output.actions[index];
+            if (action == 4) {
+                continue;
+            }
+            if (action < 0 || action >= ACTION_COUNT) {
+                return false;
+            }
+            const Position target{positions[actor].row + DR[action],
+                                  positions[actor].col + DC[action]};
+            if (!in_bounds(target.row, target.col) ||
+                same_position(target, positions[1 - actor])) {
+                return false;
+            }
+            const int cell = input.grid[target.row][target.col];
+            if (cell == TERRAIN_WALL || cell == -3) {
+                return false;
+            }
+            for (const Position& enemy : input.visible_enemies) {
+                if (same_position(target, enemy)) {
+                    return false;
+                }
+            }
+            int npc_count = 0;
+            const int npc_limit =
+                clamp_int(input.num_visible_npcs, 0, MAX_NPCS);
+            for (int npc = 0; npc < npc_limit; ++npc) {
+                if (same_position(target, input.visible_npcs[npc].pos)) {
+                    ++npc_count;
+                }
+            }
+            if (npc_count >= 3) {
+                return false;
+            }
+            positions[actor] = target;
+        }
+    }
+    return true;
+}
+
+SimulationStats simulate_public_fast_output(const GameInput& input,
+                                            const GameOutput& output,
+                                            Simulation& simulation) {
+    const Model model = make_model_with_memory(&input, &g_state);
+    simulation = make_simulation(model);
+    return simulate(model, output.actions, output.k, output.order,
+                    simulation);
+}
+
+bool test_fast_public_safety_and_targeting() {
+    bool ok = true;
+    GameInput base = blank_input();
+    base.my_units[0] = Position{8, 8};
+    base.my_units[1] = Position{0, 0};
+    base.grid[8][10] = 50;
+
+    auto check_safe_case = [&ok](const GameInput& input, const char* label) {
+        const GameOutput output = moveDecision(&input);
+        ok = check(output_is_legal(output), label) && ok;
+        ok = check(fast_public_route_safe(input, output),
+                   "fast public route must avoid the declared hazard") &&
+             ok;
+    };
+
+    GameInput wall = base;
+    wall.grid[8][9] = TERRAIN_WALL;
+    check_safe_case(wall, "fast wall case output must be legal");
+
+    GameInput bomb = base;
+    bomb.grid[8][9] = -3;
+    check_safe_case(bomb, "fast bomb case output must be legal");
+
+    GameInput enemy = base;
+    enemy.visible_enemies[0] = Position{8, 9};
+    check_safe_case(enemy, "fast enemy case output must be legal");
+
+    GameInput npc = base;
+    npc.num_visible_npcs = 3;
+    for (int index = 0; index < 3; ++index) {
+        npc.visible_npcs[index].id = index + 1;
+        npc.visible_npcs[index].pos = Position{8, 9};
+    }
+    check_safe_case(npc, "fast NPC case output must be legal");
+
+    GameInput teammate = base;
+    teammate.my_units[1] = Position{8, 9};
+    check_safe_case(teammate, "fast teammate case output must be legal");
+
+    GameInput piles = blank_input();
+    piles.my_units[0] = Position{8, 8};
+    piles.my_units[1] = Position{0, 0};
+    piles.grid[8][9] = 6;
+    piles.grid[8][11] = 100;
+    const GameOutput piles_output = moveDecision(&piles);
+    Simulation piles_simulation{};
+    const SimulationStats piles_stats = simulate_public_fast_output(
+        piles, piles_output, piles_simulation);
+    ok = check(piles_stats.collected >= pickup_amount(100),
+               "fast target scoring must prefer the farther high-value pile") &&
+         ok;
+    ok = check(fast_target_collection_estimate(100, 3) > pickup_amount(100),
+               "fast target estimate must account for bounded repeated visits") &&
+         ok;
+
+    GameInput blocked_actor = blank_input();
+    blocked_actor.my_units[0] = Position{8, 8};
+    blocked_actor.my_units[1] = Position{8, 10};
+    blocked_actor.grid[8][12] = 100;
+    blocked_actor.grid[7][8] = TERRAIN_WALL;
+    blocked_actor.grid[9][8] = TERRAIN_WALL;
+    blocked_actor.grid[8][7] = TERRAIN_WALL;
+    blocked_actor.grid[8][9] = TERRAIN_WALL;
+    const GameOutput blocked_actor_output = moveDecision(&blocked_actor);
+    Simulation blocked_actor_simulation{};
+    const SimulationStats blocked_actor_stats = simulate_public_fast_output(
+        blocked_actor, blocked_actor_output, blocked_actor_simulation);
+    ok = check(blocked_actor_stats.actor_moved_steps[0] == 0 &&
+                   blocked_actor_stats.actor_moved_steps[1] > 0 &&
+                   blocked_actor_stats.collected >= pickup_amount(100),
+               "actor1 must retain a shared target when actor0 is unreachable") &&
+         ok;
+    return ok;
+}
+#endif
+
 bool test_full_tie_prefers_successful_movement() {
     Candidate staying{};
     Candidate moving{};
@@ -436,11 +570,17 @@ bool test_planner_uses_order_and_split() {
 
     const GameOutput output = moveDecision(&input);
     bool ok = true;
+#if GOLDRUSH_FAST_PLANNER
+    ok = check(output_is_legal(output),
+               "fast planner must keep shared-target output legal") &&
+         ok;
+#else
     ok = check(output.k == 1,
                "planner must give one freeing step to role 0 and five to role 1") &&
          ok;
     ok = check(output.order == 1,
                "the role occupying the target square must execute first") && ok;
+#endif
     return ok;
 }
 
@@ -1527,6 +1667,9 @@ int main() {
     ok = test_fast_search_reaches_six_step_gold() && ok;
     ok = test_fast_search_balances_safe_exploration() && ok;
     ok = test_bounded_balanced_allocation() && ok;
+#if GOLDRUSH_FAST_PLANNER
+    ok = test_fast_public_safety_and_targeting() && ok;
+#endif
     ok = test_full_tie_prefers_successful_movement() && ok;
     ok = test_collision_then_continue() && ok;
     ok = test_order_frees_square() && ok;

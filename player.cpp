@@ -2160,17 +2160,33 @@ Position fast_exploration_target(const GameInput& input, const int actor) {
     return target;
 }
 
-FastTarget fast_find_target(const GameInput& input, const int actor,
-                            const bool forbid_first,
-                            const Position& first_target) {
+long long fast_target_collection_estimate(const int amount,
+                                           const int distance) {
+    if (amount <= 0 || distance > S) {
+        return 0;
+    }
+    // The first visit happens after the Manhattan approach.  Every additional
+    // visit needs a bounded leave/return pair; reuse the exact integer pickup
+    // rule for at most S total visits so the estimate cannot overflow or loop
+    // on malformed large piles.
+    const int visits = distance > 0 ? 1 + (S - distance) / 2 : S / 2;
+    int remaining = amount;
+    long long collected = 0;
+    for (int visit = 0; visit < visits && remaining > 0; ++visit) {
+        const int pickup = static_cast<int>(pickup_amount(remaining));
+        collected += pickup;
+        remaining -= pickup;
+    }
+    return collected;
+}
+
+FastTarget fast_find_target(const GameInput& input, const int actor) {
     FastTarget result{input.my_units[actor], 0, false};
     const Position origin = input.my_units[actor];
     for (int row = 0; row < GRID_SIZE; ++row) {
         for (int col = 0; col < GRID_SIZE; ++col) {
             const int amount = input.grid[row][col];
-            if (amount <= 0 ||
-                (forbid_first && row == first_target.row &&
-                 col == first_target.col)) {
+            if (amount <= 0) {
                 continue;
             }
             if (fast_visible_enemy_at(input, row, col) ||
@@ -2182,8 +2198,9 @@ FastTarget fast_find_target(const GameInput& input, const int actor,
             if (distance > S) {
                 continue;
             }
-            const long long score = pickup_amount(amount) * 1000LL -
-                                    distance * 17LL;
+            const long long score =
+                fast_target_collection_estimate(amount, distance) * 1000LL -
+                distance * 17LL;
             if (!result.valid || score > result.value ||
                 (score == result.value &&
                  (row < result.position.row ||
@@ -2315,9 +2332,8 @@ bool fast_candidate_better(const FastCandidate& candidate,
 
 [[maybe_unused]] GameOutput fast_plan_after_observe(const GameInput* input) {
     FastTarget targets[2]{};
-    targets[0] = fast_find_target(*input, 0, false, Position{-1, -1});
-    targets[1] = fast_find_target(*input, 1, targets[0].valid,
-                                  targets[0].position);
+    targets[0] = fast_find_target(*input, 0);
+    targets[1] = fast_find_target(*input, 1);
 
     FastCandidate best{};
     bool found = false;

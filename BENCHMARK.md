@@ -368,13 +368,16 @@ PR-13 新增严格取值为 `0/1` 的编译开关 `GOLDRUSH_FAST_PLANNER`，默�
 `moveDecision` 仍使用同一 ABI、同一观察/视野/预算/跨局重置流程，但在观察之后走
 独立的极速直连规划器，不调用 `make_model_with_memory`、`generate_actor_paths` 或
 `evaluate_candidate`。在每次决策中，它先按当前可见、可在六步内到达、且不落入已知
-墙/炸弹/可见敌人/三个以上 NPC 的金币格为两个角色各选一个确定性目标；没有目标时
-按回合与角色固定方向做探索。随后枚举 `k=0..6` 和两个执行顺序，共最多 14 个候选，
+墙/炸弹/可见敌人/三个以上 NPC 的金币格为两个角色独立选择确定性目标，不做事前
+目标去重；没有目标时按回合与角色固定方向做探索。随后枚举 `k=0..6` 和两个执行顺序，共最多 14 个候选，
 每个候选严格模拟两个角色合计六个贪心动作，动作优先缩短目标曼哈顿距离，遇到风险
 或队友占位则尝试固定顺序的其他方向，最后等待。评分顺序为已估算拾取金币、成功
 移动步数、目标距离进展、靠近三三分割点、执行顺序和字典序；候选使用固定小数组，
-不分配堆内存、不计时、不随机、不访问网络。金币重复进入在候选内用至多 12 个访问
-格的小日志保留剩余量，防止重复拾取被重复计算。
+不分配堆内存、不计时、不随机、不访问网络。金币目标的估值先按到达该格的
+Manhattan 距离计算最多访问次数：首次到达占用距离步数，余步按固定离开/返回两步
+一访，最多模拟 `S` 次 `pickup_amount` 并递减剩余量；候选执行时再用至多 12 个访问
+格的小日志共享地保留剩余量，防止重复拾取被重复计算。两个角色即使选中同一目标，
+也由候选中的实际顺序、队友碰撞和共享剩余量决定是否有收益。
 
 复杂度上界可审计：目标扫描最多 `2*17*17` 个格点；候选最多 `14*6` 个动作；每步
 动作最多检查 4 个方向、最多 12 个金币访问日志，NPC 检查最多 7 个槽位。该路径
@@ -396,17 +399,18 @@ make fast-benchmark               # 384/64，早/中/晚各 384 个稳态样本
 macOS 工作站、同一构建和 `384/64` 口径下连续三次原始总分布（单位 ns）：
 
 ```text
-run1 SUMMARY samples=1152 avg_ns=2274 p50_ns=1916 p90_ns=3292 p95_ns=3625 p99_ns=4250 max_ns=4500
-run1 checksum=1293786217536717022 illegal_outputs=0 hot_mismatches=0
-run2 SUMMARY samples=1152 avg_ns=2275 p50_ns=1792 p90_ns=3167 p95_ns=3417 p99_ns=4792 max_ns=10250
-run2 checksum=1293786217536717022 illegal_outputs=0 hot_mismatches=0
-run3 SUMMARY samples=1152 avg_ns=2591 p50_ns=2250 p90_ns=3875 p95_ns=4041 p99_ns=4250 max_ns=4542
-run3 checksum=1293786217536717022 illegal_outputs=0 hot_mismatches=0
+run1 SUMMARY samples=1152 avg_ns=3436 p50_ns=3167 p90_ns=5916 p95_ns=6208 p99_ns=6917 max_ns=82792
+run1 checksum=14644239313100291992 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY samples=1152 avg_ns=2273 p50_ns=1833 p90_ns=3209 p95_ns=3375 p99_ns=3958 max_ns=33083
+run2 checksum=14644239313100291992 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY samples=1152 avg_ns=2285 p50_ns=1833 p90_ns=3250 p95_ns=3458 p99_ns=4250 max_ns=31375
+run3 checksum=14644239313100291992 illegal_outputs=0 hot_mismatches=0
 ```
 
 三次均满足本任务门槛 `P90<=12000 ns`、`P99<=20000 ns`，checksum 稳定且无非法
 输出/热回放不一致。`make fast-final-check` 还通过了 fast 单测、固定种子 10,000
-输入双遍 fuzz（checksum `9587441311374797825`）、ASAN+UBSAN 和 `moveDecision` ABI
-门禁；默认宏 0 的 `make final-check` 也通过。PR-13 仍未在赛事服务器或比赛平台做
+输入双遍 fuzz（checksum `15318515965758964936`）、ASAN+UBSAN 和 `moveDecision` ABI
+门禁；fast 公共入口专项单测还直接追踪五类风险目标、近小堆/稍远大堆的实际拾取，
+以及 actor0 被墙封锁时 actor1 仍能获取共享金币；默认宏 0 的 `make final-check` 也通过。PR-13 仍未在赛事服务器或比赛平台做
 A/B，未改变默认宏，不能据此宣称对手胜率或平台收益提升；未知迷雾动态、金币路径
 绕墙能力和区域快照利用仍明显弱于 PR-12，是提交前必须由主线程实战验证的残余风险。
