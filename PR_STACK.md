@@ -740,3 +740,62 @@ player151:         0/3
 PR14 实战验收，作为下一依赖栈的候选基础；但样本仅 18 局，不能外推正式新地图或总体
 长期胜率，当前仍默认关闭。主要残余风险是无长期地图记忆、零视野购买、绕墙能力较弱，
 以及无法反超约 `0.18--0.28 us` 的极快对手。
+
+## PR-15 `codex/pr-15-visible-window-scan`（待主线程审核）
+
+基础：PR-14 Turbo 主线程合入提交
+`7d60e244e7a682cc7cb3f7afcf39c8ade88fd926`。
+
+Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr15-visible-window-scan`。
+
+文件所有权仅限 `player.cpp`、`tests/test_player.cpp`、`tests/benchmark_player.cpp`、
+`Makefile`、`BENCHMARK.md` 和 `PR_STACK.md`；不得修改 `game_api.h` 或其他文件，不得
+连接赛事服务器/平台、push、创建或合并远端 PR。
+
+### 目标与边界
+
+PR-14 Turbo 在正式 vp=0 宿主输入上始终不购买视野。根据 API 的当前视野约束，
+`GameInput.grid` 中的非雾动态格只可能位于两个己方角色半径 2 方形视野的并集。PR-15
+将 `turbo_find_targets` 的 17x17 全盘扫描改为两个截断半径 2 矩形的并集扫描：第一个
+矩形完整处理，第二个矩形只处理第一矩形外的格子，不引入 289 字节标记数组。目标评分、
+行列 tie-break、敌人/3+ NPC 过滤、两个角色共享可见知识和后续所有安全检查不变。
+
+为支持等价验证，目标给定后的 Turbo 规划抽取为 `turbo_plan_from_targets`；生产路径
+不保留全盘参考热路径。非法/合成的“视野外仍有可见金币”输入不属于行为等价承诺，
+但入口仍返回合法、确定且安全的输出。Turbo benchmark 仅在 Turbo 编译条件下把历史
+全盘合成输入归一为合法 vp=0 视野；默认/Fast benchmark 输入与 checksum 不改。
+
+### 主线程审核门禁
+
+- 检查真实 worktree、branch、HEAD、精确 base/merge-base、clean 状态、完整 diff 和
+  越界文件；确认默认宏 0、Fast 宏 1 与 Turbo 路由边界未被改变；
+- 独立运行 `git diff --check`、默认 `make final-check`、Fast `make fast-final-check`、
+  Turbo `make turbo-final-check`；Turbo 另运行固定种子 20,000 条合法 vp=0 输入双遍
+  公共输出等价、目标字段参考扫描、ASAN+UBSAN、唯一 `moveDecision` ABI 与体积门禁；
+- 同一 `384/64` Turbo benchmark 连续三次，要求每次 P50<=350 ns、P90<=900 ns、
+  P99<=1500 ns，checksum 稳定，`illegal_outputs=0`、`hot_mismatches=0`；
+- 测试语料覆盖边角、重叠/不重叠视野、金币、NPC、敌人，并如实保留视野外动态格限制。
+
+### Luna 本地实现与证据
+
+分支、HEAD/提交由主线程审核时核对；修改文件仅为上述六个授权文件。Turbo 单测质量
+摘要为：
+
+```text
+QUALITY_SUMMARY cases=9 legal=9 known_risk_violations=0 simulated_collected=488 successful_moves=51
+TURBO_WINDOW_EQUIV inputs=20000 passes=2 checksum=15345505160056744096
+```
+
+同一 macOS `384/64` Turbo benchmark 连续三次原始摘要如下；三次满足本栈门禁：
+
+```text
+run1 SUMMARY samples=1152 avg_ns=249 p50_ns=250 p90_ns=375 p95_ns=458 p99_ns=542 max_ns=667
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY samples=1152 avg_ns=225 p50_ns=208 p90_ns=375 p95_ns=417 p99_ns=500 max_ns=625
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY samples=1152 avg_ns=200 p50_ns=167 p90_ns=333 p95_ns=375 p99_ns=459 max_ns=584
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+上述是 Luna worktree 的本地证据；官方服务器产物、平台回放和是否进入下一栈由主线程
+独立审核，不能由本地 benchmark 推导胜率或先手比例。

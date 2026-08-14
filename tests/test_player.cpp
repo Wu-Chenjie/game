@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -137,7 +138,13 @@ bool test_repeated_pickup() {
 
 bool test_fast_search_reaches_six_step_gold() {
     GameInput input = blank_input();
+#if GOLDRUSH_TURBO_PLANNER
+    // Turbo only promises dynamic cells inside the two current radius-2
+    // views; keep this public quality case legal under that contract.
+    input.my_units[0] = Position{8, 6};
+#else
     input.my_units[0] = Position{8, 2};
+#endif
     input.my_units[1] = Position{0, 0};
     input.grid[8][8] = 100;
 
@@ -240,7 +247,11 @@ bool test_bounded_balanced_allocation() {
          ok;
 
     GameInput six_step = blank_input();
+#if GOLDRUSH_TURBO_PLANNER
+    six_step.my_units[0] = Position{8, 6};
+#else
     six_step.my_units[0] = Position{8, 2};
+#endif
     six_step.my_units[1] = Position{0, 0};
     six_step.grid[8][8] = 100;
     const GameOutput six_step_output = moveDecision(&six_step);
@@ -509,7 +520,12 @@ bool test_fast_public_safety_and_targeting() {
     piles.my_units[0] = Position{8, 8};
     piles.my_units[1] = Position{0, 0};
     piles.grid[8][9] = 6;
+#if GOLDRUSH_TURBO_PLANNER
+    // Keep both dynamic cells inside actor 0's legal radius-2 view.
+    piles.grid[8][10] = 100;
+#else
     piles.grid[8][11] = 100;
+#endif
 #if GOLDRUSH_TURBO_PLANNER
     const PersistentState piles_before_state = g_state;
 #endif
@@ -705,6 +721,293 @@ bool test_turbo_snapshot_id_mapping() {
     ok = check(simulation.positions[0].col > input.my_units[0].col &&
                    simulation.positions[1].col > input.my_units[1].col,
                "snapshot id=5 must direct both routes toward the right region") &&
+         ok;
+    return ok;
+}
+
+bool turbo_visible_from(const Position& position, const Position& center) {
+    return absolute_difference(position.row, center.row) <= VIEW_RADIUS &&
+           absolute_difference(position.col, center.col) <= VIEW_RADIUS;
+}
+
+bool turbo_legal_visible(const Position& position, const Position& first,
+                         const Position& second) {
+    return turbo_visible_from(position, first) ||
+           turbo_visible_from(position, second);
+}
+
+class TurboWindowRng {
+public:
+    explicit TurboWindowRng(const std::uint32_t seed) : state_(seed) {}
+
+    std::uint32_t next() {
+        state_ ^= state_ << 13;
+        state_ ^= state_ >> 17;
+        state_ ^= state_ << 5;
+        return state_;
+    }
+
+    int below(const int limit) {
+        return static_cast<int>(next() % static_cast<std::uint32_t>(limit));
+    }
+
+private:
+    std::uint32_t state_;
+};
+
+bool turbo_position_available(const Position& candidate,
+                              const GameInput& input, const int enemy_count,
+                              const int npc_count) {
+    if (!turbo_legal_visible(candidate, input.my_units[0],
+                             input.my_units[1]) ||
+        same_position(candidate, input.my_units[0]) ||
+        same_position(candidate, input.my_units[1])) {
+        return false;
+    }
+    for (int index = 0; index < enemy_count; ++index) {
+        if (same_position(candidate, input.visible_enemies[index])) {
+            return false;
+        }
+    }
+    for (int index = 0; index < npc_count; ++index) {
+        if (same_position(candidate, input.visible_npcs[index].pos)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Position turbo_random_visible_position(TurboWindowRng& rng,
+                                       const GameInput& input,
+                                       const int enemy_count,
+                                       const int npc_count) {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const Position center = rng.below(2) == 0 ? input.my_units[0]
+                                                   : input.my_units[1];
+        const Position candidate{
+            clamp_int(center.row + rng.below(5) - VIEW_RADIUS, 0,
+                      GRID_SIZE - 1),
+            clamp_int(center.col + rng.below(5) - VIEW_RADIUS, 0,
+                      GRID_SIZE - 1)};
+        if (turbo_position_available(candidate, input, enemy_count,
+                                     npc_count)) {
+            return candidate;
+        }
+    }
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            const Position candidate{row, col};
+            if (turbo_position_available(candidate, input, enemy_count,
+                                         npc_count)) {
+                return candidate;
+            }
+        }
+    }
+    return Position{0, 0};
+}
+
+GameInput turbo_legal_window_input(TurboWindowRng& rng, const int index) {
+    GameInput input = blank_input();
+    const int pattern = index & 3;
+    if (pattern == 0) {
+        input.my_units[0] = Position{0, 0};
+        input.my_units[1] = Position{16, 16};
+    } else if (pattern == 1) {
+        input.my_units[0] = Position{0, 2};
+        input.my_units[1] = Position{0, 4};
+    } else if (pattern == 2) {
+        input.my_units[0] = Position{8, 8};
+        input.my_units[1] = Position{8, 10};
+    } else {
+        input.my_units[0] = Position{8, 2};
+        input.my_units[1] = Position{8, 14};
+    }
+    if (index >= 4) {
+        input.my_units[0] = Position{rng.below(GRID_SIZE),
+                                     rng.below(GRID_SIZE)};
+        do {
+            input.my_units[1] = Position{rng.below(GRID_SIZE),
+                                         rng.below(GRID_SIZE)};
+        } while (same_position(input.my_units[0], input.my_units[1]));
+    }
+    input.round = index % (VISION_LAST_ROUND + 1);
+    input.my_units_gold[0] = rng.below(501);
+    input.my_units_gold[1] = rng.below(501);
+    input.gold_opp = rng.below(1001);
+
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            const Position position{row, col};
+            if (!turbo_legal_visible(position, input.my_units[0],
+                                     input.my_units[1])) {
+                input.grid[row][col] = TERRAIN_UNKNOWN;
+                continue;
+            }
+            const int roll = rng.below(100);
+            if (roll < 12) {
+                input.grid[row][col] = TERRAIN_WALL;
+            } else if (roll < 17) {
+                input.grid[row][col] = -3;
+            } else if (roll < 47) {
+                input.grid[row][col] = 1 + rng.below(100);
+            } else {
+                input.grid[row][col] = TERRAIN_FREE;
+            }
+        }
+    }
+    input.grid[input.my_units[0].row][input.my_units[0].col] = TERRAIN_FREE;
+    input.grid[input.my_units[1].row][input.my_units[1].col] = TERRAIN_FREE;
+
+    input.visible_enemies[0] = Position{-1, -1};
+    input.visible_enemies[1] = Position{-1, -1};
+    const int enemy_count = rng.below(3);
+    for (int enemy = 0; enemy < enemy_count; ++enemy) {
+        Position position =
+            turbo_random_visible_position(rng, input, enemy, 0);
+        input.visible_enemies[enemy] = position;
+        input.grid[position.row][position.col] = TERRAIN_FREE;
+    }
+
+    input.num_visible_npcs = rng.below(MAX_NPCS + 1);
+    for (int npc = 0; npc < MAX_NPCS; ++npc) {
+        input.visible_npcs[npc].id = npc < input.num_visible_npcs ? npc + 1 : 0;
+        if (npc < input.num_visible_npcs) {
+            input.visible_npcs[npc].pos =
+                turbo_random_visible_position(rng, input, enemy_count, npc);
+            input.grid[input.visible_npcs[npc].pos.row]
+                      [input.visible_npcs[npc].pos.col] = TERRAIN_FREE;
+        } else {
+            input.visible_npcs[npc].pos = Position{-1, -1};
+        }
+    }
+    return input;
+}
+
+void turbo_full_reference_targets(const GameInput& input,
+                                  TurboTarget targets[2]) {
+    targets[0] = TurboTarget{input.my_units[0], 0, false};
+    targets[1] = TurboTarget{input.my_units[1], 0, false};
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            const int amount = input.grid[row][col];
+            if (amount <= 0 || turbo_visible_enemy_at(input, row, col) ||
+                turbo_visible_npc_count(input, row, col) >= 3) {
+                continue;
+            }
+            for (int actor = 0; actor < 2; ++actor) {
+                const Position origin = input.my_units[actor];
+                const int distance = absolute_difference(origin.row, row) +
+                                     absolute_difference(origin.col, col);
+                if (distance > S) {
+                    continue;
+                }
+                const long long score =
+                    turbo_collection_estimate(amount, distance) * 1000LL -
+                    distance * 17LL;
+                TurboTarget& best = targets[actor];
+                if (!best.valid || score > best.value ||
+                    (score == best.value &&
+                     (row < best.position.row ||
+                      (row == best.position.row && col < best.position.col)))) {
+                    best.position = Position{row, col};
+                    best.value = score;
+                    best.valid = true;
+                }
+            }
+        }
+    }
+}
+
+bool turbo_target_equal(const TurboTarget& lhs, const TurboTarget& rhs) {
+    return lhs.valid == rhs.valid && lhs.value == rhs.value &&
+           same_position(lhs.position, rhs.position);
+}
+
+bool test_turbo_visible_window_equivalence() {
+    constexpr int INPUTS = 20000;
+    constexpr std::uint32_t SEED = 0x4f1bbcdcU;
+    std::uint64_t first_checksum = 0;
+    std::uint64_t second_checksum = 0;
+    int edge_cases = 0;
+    int overlap_cases = 0;
+    int separated_cases = 0;
+    int gold_cells = 0;
+    int npc_cases = 0;
+    int enemy_cases = 0;
+    bool ok = true;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        TurboWindowRng rng(SEED);
+        std::uint64_t checksum = 0;
+        for (int index = 0; index < INPUTS; ++index) {
+            const GameInput input = turbo_legal_window_input(rng, index);
+            if (pass == 0) {
+                const bool edge = input.my_units[0].row == 0 ||
+                                  input.my_units[0].row == GRID_SIZE - 1 ||
+                                  input.my_units[0].col == 0 ||
+                                  input.my_units[0].col == GRID_SIZE - 1 ||
+                                  input.my_units[1].row == 0 ||
+                                  input.my_units[1].row == GRID_SIZE - 1 ||
+                                  input.my_units[1].col == 0 ||
+                                  input.my_units[1].col == GRID_SIZE - 1;
+                const bool overlap =
+                    turbo_visible_from(input.my_units[0], input.my_units[1]) ||
+                    turbo_visible_from(input.my_units[1], input.my_units[0]);
+                edge_cases += edge ? 1 : 0;
+                overlap_cases += overlap ? 1 : 0;
+                separated_cases += overlap ? 0 : 1;
+                for (int row = 0; row < GRID_SIZE; ++row) {
+                    for (int col = 0; col < GRID_SIZE; ++col) {
+                        gold_cells += input.grid[row][col] > 0 ? 1 : 0;
+                    }
+                }
+                npc_cases += input.num_visible_npcs > 0 ? 1 : 0;
+                enemy_cases += in_bounds(input.visible_enemies[0].row,
+                                         input.visible_enemies[0].col)
+                                   ? 1
+                                   : 0;
+            }
+            TurboTarget reference[2]{};
+            TurboTarget optimized[2]{};
+            turbo_full_reference_targets(input, reference);
+            turbo_find_targets(input, optimized);
+            ok = check(turbo_target_equal(reference[0], optimized[0]) &&
+                           turbo_target_equal(reference[1], optimized[1]),
+                       "Turbo visible-window targets must match full reference") &&
+                 ok;
+
+            const GameOutput actual = moveDecision(&input);
+            const GameOutput expected =
+                turbo_plan_from_targets(&input, reference);
+            ok = check(output_equal(actual, expected),
+                       "Turbo visible-window output must match full reference") &&
+                 ok;
+            if (!output_is_legal(actual)) {
+                ok = check(false, "Turbo visible-window output must be legal") &&
+                     ok;
+            }
+            for (int action : actual.actions) {
+                checksum = checksum * 11U +
+                           static_cast<std::uint64_t>(action + 1);
+            }
+            checksum = checksum * 7U + static_cast<std::uint64_t>(actual.k + 1);
+            checksum = checksum * 3U +
+                       static_cast<std::uint64_t>(actual.order + 1);
+        }
+        if (pass == 0) {
+            first_checksum = checksum;
+        } else {
+            second_checksum = checksum;
+        }
+    }
+    std::cout << "TURBO_WINDOW_EQUIV inputs=" << INPUTS
+              << " passes=2 checksum=" << first_checksum << '\n';
+    ok = check(edge_cases > 0 && overlap_cases > 0 && separated_cases > 0 &&
+                   gold_cells > 0 && npc_cases > 0 && enemy_cases > 0,
+               "Turbo equivalence corpus must cover view/risk categories") &&
+         ok;
+    ok = check(first_checksum != 0 && first_checksum == second_checksum,
+               "Turbo visible-window checksum must be stable") &&
          ok;
     return ok;
 }
@@ -1924,6 +2227,7 @@ int main() {
 #endif
 #if GOLDRUSH_TURBO_PLANNER
     ok = test_turbo_snapshot_id_mapping() && ok;
+    ok = test_turbo_visible_window_equivalence() && ok;
 #endif
     ok = test_full_tie_prefers_successful_movement() && ok;
     ok = test_collision_then_continue() && ok;

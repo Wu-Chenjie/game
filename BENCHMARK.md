@@ -547,3 +547,35 @@ player7 三局先手为 `449/445/457` 并全胜；player123 三局先手为 `292
 PR14 实战验收，作为下一依赖栈的候选基础；但样本仅 18 局，不能外推正式新地图或总体
 长期胜率，当前仍默认关闭。主要残余风险是无长期地图记忆、零视野购买、绕墙能力较弱，
 以及无法反超约 `0.18--0.28 us` 的极快对手。
+
+## PR-15 Turbo 可见窗口扫描
+
+PR-14 Turbo 的正式 vp=0 输入中，`grid` 的非雾动态格只出现在两个己方角色当前
+半径 2 方形视野的并集。PR-15 将 Turbo 目标发现从 17x17 全盘扫描缩为两个截断矩形
+的并集扫描；重叠格只处理一次，目标评分、行列 tie-break、NPC/敌人过滤与后续路线
+安全检查保持不变。生产路径没有保留全盘参考热路径。
+
+因此，下面的等价承诺只适用于合法 vp=0 宿主输入。合成的“视野外仍有可见金币”输入
+不在等价承诺内；Turbo benchmark 在 Turbo 条件下将历史全盘合成输入归一到合法视野，
+默认/Fast benchmark 不做此归一化。
+
+Turbo 单测包含固定种子 20,000 条合法 vp=0 输入，逐条将两个 TurboTarget 与测试内
+17x17 全盘参考扫描比较，并用参考目标重放给定目标后的规划，比较真实公开
+`GameOutput` 的完整字节；双遍 checksum 必须一致：
+
+```text
+TURBO_WINDOW_EQUIV inputs=20000 passes=2 checksum=15345505160056744096
+```
+
+同一 macOS `384/64` Turbo benchmark 连续三次：
+
+```text
+run1 SUMMARY samples=1152 avg_ns=249 p50_ns=250 p90_ns=375 p95_ns=458 p99_ns=542 max_ns=667
+run1 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run2 SUMMARY samples=1152 avg_ns=225 p50_ns=208 p90_ns=375 p95_ns=417 p99_ns=500 max_ns=625
+run2 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+run3 SUMMARY samples=1152 avg_ns=200 p50_ns=167 p90_ns=333 p95_ns=375 p99_ns=459 max_ns=584
+run3 checksum=8828971852757025577 illegal_outputs=0 hot_mismatches=0
+```
+
+三次均满足 P50<=350 ns、P90<=900 ns、P99<=1500 ns，且没有非法输出或热回放不一致。
