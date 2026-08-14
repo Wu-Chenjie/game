@@ -510,3 +510,41 @@ checksum 和一行机器可读摘要。PR-11 不做性能/策略优化，不提�
 5. 有问题时将具体要求退回原线程修正；
 6. 审核通过才进入下一层；
 7. 未经主线程审核不创建或合并 PR。
+
+## PR-12 `codex/pr-12-equivalent-speed`
+
+基础：PR-11 合入后的精确提交
+`15b8b1489d92bf636a38a605b0517c4aa2daf43a`；不基于或混入 PR-09。
+
+Luna 独立 worktree：`/Users/wuchenjie/.codex/worktrees/pr12-equivalent-speed`。
+
+文件所有权仅限 `player.cpp`、`BENCHMARK.md`、`PR_STACK.md` 和必要的
+`tests/test_player.cpp` 等价性/边界测试；本次未修改测试文件、Makefile、
+`game_api.h` 或其他策略文件。Luna 未 push、创建或合并远端 PR，也未提交平台。
+
+边界：只做合法输入行为等价的 P90 性能优化，不改变 `PATH_BEAM_WIDTH`、
+`PATH_DIVERSE_ENDPOINTS`、候选集合、评分、tie-break、敌方时序混合、视野、
+区域、经济或重置规则。具体优化为纯几何缓存、精确有界邻域循环、row-major
+金币位置索引和风险条件已证明为空时的专用执行路径；没有新增策略信号。
+
+主线程审核证据：
+
+- 实际 worktree、分支和基础提交正确；完整 diff 仅含授权的 `player.cpp`、
+  `BENCHMARK.md`、`PR_STACK.md`，`git diff --check` 通过。
+- PR-11 benchmark 基线总 P90 `820,000--822,083 ns`；PR-12 连续三次为
+  `509,959/507,292/509,250 ns`，P99 为 `697,500/769,708/733,500 ns`，
+  checksum 每次均为 `16988285497767996352`，均无非法输出或热点复放差异；
+  P90 降幅约 37.8%--38.1%，超过 35% 门槛。
+- release fuzz checksum `1375986178542659111` 保持不变；完整
+  `make final-check`（严格构建、单测、benchmark、release 双遍 fuzz、
+  ASAN+UBSAN、ABI/大小）通过。
+- 将 PR-11 基线共享库与候选共享库放入同一确定性比较器，执行 100 局、每局
+  80 回合共 8,000 个输入，`GameOutput` 逐字节完全一致；这覆盖可见/迷雾、
+  金币/炸弹、敌方/NPC、快照和持久多回合状态。
+- 未修改 `tests/test_player.cpp`：现有单测已覆盖相应边界，新增的共享库随机
+  等价回放作为临时审核证据，不改变仓库测试口径。
+
+残余风险：几何缓存初始化使用进程内惰性状态，默认平台单线程调用入口；若赛事
+宿主在同一进程内并发调用 `moveDecision`，原有全局 `g_state` 也已不具备线程安全性，
+因此该风险不属于 PR-12 新增的策略差异。平台真实先后手/地图分布仍可能与本地
+benchmark 不同，需由主线程按既有平台门禁复核；PR-12 本身不提交新的实战策略。
