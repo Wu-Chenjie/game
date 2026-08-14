@@ -1,4 +1,4 @@
-# GoldRush 2.0 最终候选
+# GoldRush 2.0 模拟赛冻结版本
 
 本仓库的提交候选是 `player.cpp`，入口为：
 
@@ -6,9 +6,10 @@
 extern "C" GameOutput moveDecision(const GameInput* input);
 ```
 
-当前冠军候选由已验收 PR-01 至 PR-08 组成。PR-09 的在线对手风险实验未通过
-实战门禁，已整层回滚，不在当前源码中。PR-10 只做提交硬化，不增加策略评分
-信号。远端 PR #1--#9 均为开放 Draft，保持依赖链但尚未合并。
+模拟赛冻结版本是已验收的 PR-15 Turbo 可见窗口扫描。普通 `make` 与 `make
+final-check` 默认启用 `GOLDRUSH_TURBO_PLANNER=1`、`GOLDRUSH_FAST_PLANNER=0`；
+Turbo 固定 `vp=0` 且不读写持久状态。legacy（默认规划器）和 Fast 仅保留为显式、
+可回滚的构建路径。PR-16 热路径实验未验收，不在本版本中。
 
 ## 构建与验证
 
@@ -18,9 +19,11 @@ extern "C" GameOutput moveDecision(const GameInput* input);
 make final-check
 ```
 
-它会从清理状态依次执行严格共享库构建、全部单测、128 样本 benchmark、固定
+它会从清理状态依次执行默认 Turbo 严格共享库构建、全部单测、`384/64` benchmark（1,152
+个稳态样本）、固定
 种子 10,000 输入双遍 release fuzz、ASAN+UBSAN 全量单测/fuzz，以及最终
-`moveDecision` ABI 与 16 MiB 大小上限检查。单独目标包括：
+`moveDecision` ABI、16 MiB 大小上限、默认与显式 Turbo checksum 等价和宏互斥矩阵。
+单独目标包括：
 
 ```sh
 make strict-build
@@ -29,8 +32,21 @@ make benchmark
 make fuzz
 make sanitize
 make artifact-check
+make turbo-final-check
+make fast-final-check
+make legacy-final-check
+make macro-check
 make clean
 ```
+
+默认发布物可直接用以下命令构建；提交时只上传生成的 `player.so`：
+
+```sh
+make clean && make final-check
+sha256sum player.so       # macOS 可用 shasum -a 256 player.so
+```
+
+不要在命令或文档中写入凭据、服务器 IP 或 token。
 
 官方 Linux GCC 14.3.1 验证所用构建命令为：
 
@@ -58,8 +74,10 @@ g++ -std=c++17 -O2 -march=native -fPIC -Wall -Wextra -Werror \
 - 分层公测矩阵选择约第 10/20/40/60/79/99 名并覆盖三图，共 4 胜 14 负，
   样本胜率 22.22%；地图 1/2/3 分别为 3:3、1:5、0:6。
 
-主线程已向当前开放的模拟赛阶段提交该最终 Linux 候选；提交成功后平台尚未
-生成模拟赛对局。本文不存放任何账号、口令、token 或服务器信息。
+PR-15 已验收的固定平台矩阵为 6 个对手、3 张地图、18 局，战绩 `9/18`；9,000
+回合中 `cost/order` 一致 `8957/9000`。这是冻结版本的已知证据，不是新胜率承诺；
+启用 Turbo 默认值是发布决策，不是新增胜率证据。本文不存放任何账号、口令、token
+或服务器信息。
 
 ## 接口合法性
 
