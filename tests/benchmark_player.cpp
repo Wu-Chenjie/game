@@ -1,12 +1,50 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #include "../player.cpp"
 
 namespace {
+
+constexpr int BUCKET_COUNT = 3;
+constexpr int KIND_COUNT = 3;
+constexpr int DEFAULT_SAMPLES_PER_BUCKET = 384;
+constexpr int DEFAULT_WARMUP_SAMPLES = 64;
+
+enum class RoundBucket : int {
+    Early = 0,
+    Middle = 1,
+    Late = 2,
+};
+
+const char* bucket_name(const RoundBucket bucket) {
+    switch (bucket) {
+        case RoundBucket::Early:
+            return "early";
+        case RoundBucket::Middle:
+            return "middle";
+        case RoundBucket::Late:
+            return "late";
+    }
+    return "unknown";
+}
+
+int bucket_round(const RoundBucket bucket) {
+    switch (bucket) {
+        case RoundBucket::Early:
+            return 32;
+        case RoundBucket::Middle:
+            return 220;
+        case RoundBucket::Late:
+            return 460;
+    }
+    return 32;
+}
 
 class Rng {
 public:
@@ -88,62 +126,316 @@ bool legal(const GameOutput& output) {
            output.vp <= 2;
 }
 
+using Clock = std::chrono::steady_clock;
+
+std::uint64_t elapsed_ns(const Clock::time_point begin,
+                         const Clock::time_point end) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin)
+            .count());
+}
+
+struct Distribution {
+    std::vector<std::uint64_t> values;
+
+    void add(const std::uint64_t value) { values.push_back(value); }
+
+    std::uint64_t percentile(const double fraction) const {
+        if (values.empty()) {
+            return 0;
+        }
+        std::vector<std::uint64_t> sorted = values;
+        std::sort(sorted.begin(), sorted.end());
+        const std::size_t index = static_cast<std::size_t>(
+            fraction * static_cast<double>(sorted.size() - 1));
+        return sorted[index];
+    }
+
+    std::uint64_t maximum() const {
+        return values.empty() ? 0
+                              : *std::max_element(values.begin(), values.end());
+    }
+
+    std::uint64_t average() const {
+        if (values.empty()) {
+            return 0;
+        }
+        std::uint64_t total = 0;
+        for (const std::uint64_t value : values) {
+            total += value;
+        }
+        return total / values.size();
+    }
+};
+
+struct PhaseDistributions {
+    Distribution observe;
+    Distribution model;
+    Distribution paths;
+    Distribution joint;
+    Distribution vision;
+
+    void add(const std::uint64_t observe_ns, const std::uint64_t model_ns,
+             const std::uint64_t paths_ns, const std::uint64_t joint_ns,
+             const std::uint64_t vision_ns) {
+        observe.add(observe_ns);
+        model.add(model_ns);
+        paths.add(paths_ns);
+        joint.add(joint_ns);
+        vision.add(vision_ns);
+    }
+};
+
+struct HotTiming {
+    std::uint64_t observe_ns = 0;
+    std::uint64_t model_ns = 0;
+    std::uint64_t paths_ns = 0;
+    std::uint64_t joint_ns = 0;
+    std::uint64_t vision_ns = 0;
+    GameOutput output{};
+};
+
+// Replays the existing production stages in the benchmark translation unit.
+// This intentionally calls the existing functions without changing player.cpp.
+// The caller snapshots/restores g_state so this is observational only.
+HotTiming measure_hot_stages(const GameInput& input,
+                             const PersistentState& initial_state,
+                             const GameOutput& expected) {
+    HotTiming timing;
+    g_state = initial_state;
+
+    const auto observe_begin = Clock::now();
+    observe_input(&input);
+    const auto observe_end = Clock::now();
+    timing.observe_ns = elapsed_ns(observe_begin, observe_end);
+
+    const auto model_begin = Clock::now();
+    const Model model = make_model_with_memory(&input, &g_state);
+    const auto model_end = Clock::now();
+    timing.model_ns = elapsed_ns(model_begin, model_end);
+    if (!model.valid) {
+        timing.output = fallback_output();
+        return timing;
+    }
+
+    PathSet paths[2][S + 1]{};
+    const auto paths_begin = Clock::now();
+    generate_actor_paths(model, 0, paths[0]);
+    generate_actor_paths(model, 1, paths[1]);
+    const auto paths_end = Clock::now();
+    timing.paths_ns = elapsed_ns(paths_begin, paths_end);
+
+    Candidate best{};
+    bool found = false;
+    const auto joint_begin = Clock::now();
+    for (int k = 0; k <= S; ++k) {
+        const PathSet& first_paths = paths[0][k];
+        const PathSet& second_paths = paths[1][S - k];
+        for (int first_index = 0; first_index < first_paths.count;
+             ++first_index) {
+            for (int second_index = 0; second_index < second_paths.count;
+                 ++second_index) {
+                int actions[S]{};
+                for (int index = 0; index < k; ++index) {
+                    actions[index] =
+                        first_paths.options[first_index].actions[index];
+                }
+                for (int index = k; index < S; ++index) {
+                    actions[index] = second_paths.options[second_index]
+                                         .actions[index - k];
+                }
+
+                const int order_count = (k == 0 || k == S) ? 1 : 2;
+                for (int order = 0; order < order_count; ++order) {
+                    const Candidate candidate =
+                        evaluate_candidate(model, actions, k, order);
+                    if (!found || better_candidate(candidate, best)) {
+                        best = candidate;
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    const auto joint_end = Clock::now();
+    timing.joint_ns = elapsed_ns(joint_begin, joint_end);
+
+    if (!found) {
+        timing.output = fallback_output();
+        return timing;
+    }
+
+    GameOutput output{};
+    std::memcpy(output.actions, best.actions, sizeof(output.actions));
+    output.k = best.k;
+    output.order = best.order;
+    output.vp = 0;
+
+    const auto vision_begin = Clock::now();
+    const int round = clamp_int(input.round, 0, VISION_LAST_ROUND);
+    if (g_state.vision_last_decision_round == round) {
+        output.vp = g_state.vision_last_decision_vp;
+    } else {
+        output.vp = choose_vision_purchase(&input, g_state);
+        g_state.vision_last_decision_round = round;
+        g_state.vision_last_decision_vp = output.vp;
+        if (output.vp == 1 || output.vp == 2) {
+            const int cost = output.vp == 1 ? VP1_COST : VP2_COST;
+            g_state.vision_spent += cost;
+            g_state.vision_last_purchase_round = round;
+        }
+    }
+    const auto vision_end = Clock::now();
+    timing.vision_ns = elapsed_ns(vision_begin, vision_end);
+    timing.output = output;
+
+    if (std::memcmp(&timing.output, &expected, sizeof(GameOutput)) != 0) {
+        std::cerr << "hot-stage replay output mismatch\n";
+    }
+    return timing;
+}
+
+void print_distribution(const std::string& prefix, const Distribution& values) {
+    std::cout << prefix << " samples=" << values.values.size()
+              << " avg_ns=" << values.average()
+              << " p50_ns=" << values.percentile(0.50)
+              << " p90_ns=" << values.percentile(0.90)
+              << " p95_ns=" << values.percentile(0.95)
+              << " p99_ns=" << values.percentile(0.99)
+              << " max_ns=" << values.maximum() << '\n';
+}
+
+void print_phase(const char* bucket, const char* phase,
+                 const Distribution& values) {
+    std::cout << "HOT_SUMMARY bucket=" << bucket << " phase=" << phase
+              << " samples=" << values.values.size()
+              << " avg_ns=" << values.average()
+              << " p50_ns=" << values.percentile(0.50)
+              << " p90_ns=" << values.percentile(0.90)
+              << " p95_ns=" << values.percentile(0.95)
+              << " p99_ns=" << values.percentile(0.99)
+              << " max_ns=" << values.maximum() << '\n';
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    const int samples = argc > 1 ? std::atoi(argv[1]) : 128;
-    if (samples <= 0) {
-        std::cerr << "sample count must be positive\n";
+    const int samples_per_bucket =
+        argc > 1 ? std::atoi(argv[1]) : DEFAULT_SAMPLES_PER_BUCKET;
+    const int warmup_samples =
+        argc > 2 ? std::atoi(argv[2]) : DEFAULT_WARMUP_SAMPLES;
+    if (samples_per_bucket <= 0 || warmup_samples < 0) {
+        std::cerr << "samples_per_bucket must be positive; warmup_samples "
+                     "must be non-negative\n";
         return 2;
     }
 
-    std::vector<double> milliseconds;
-    milliseconds.reserve(static_cast<std::size_t>(samples));
-    double kind_total[3]{};
-    int kind_count[3]{};
-    unsigned long long output_checksum = 0;
-    Rng rng(0x5eed1234U);
-    for (int index = 0; index < samples; ++index) {
-        const int kind = index % 3;
-        GameInput input = benchmark_input(index == 0 ? 0 : index, kind, rng);
-        const auto begin = std::chrono::steady_clock::now();
-        const GameOutput output = moveDecision(&input);
-        const auto end = std::chrono::steady_clock::now();
-        if (!legal(output)) {
-            std::cerr << "illegal output at sample " << index << '\n';
-            return 1;
+    Distribution total;
+    Distribution by_kind[BUCKET_COUNT][KIND_COUNT];
+    Distribution by_bucket[BUCKET_COUNT];
+    PhaseDistributions hot[BUCKET_COUNT];
+    std::uint64_t output_checksum = 0;
+    int illegal_outputs = 0;
+    int hot_mismatches = 0;
+    std::uint64_t cold_start_ns[BUCKET_COUNT][KIND_COUNT]{};
+
+    for (int bucket_index = 0; bucket_index < BUCKET_COUNT; ++bucket_index) {
+        const RoundBucket bucket = static_cast<RoundBucket>(bucket_index);
+        const int representative_round = bucket_round(bucket);
+        Rng rng(0x5eed1234U + static_cast<unsigned int>(bucket_index) * 0x101U);
+
+        // Cold start is deliberately measured outside the steady-state
+        // distributions.  Each kind gets an independent fresh state sample.
+        for (int kind = 0; kind < KIND_COUNT; ++kind) {
+            reset_persistent_state(g_state);
+            const GameInput input = benchmark_input(representative_round, kind,
+                                                    rng);
+            const auto begin = Clock::now();
+            const GameOutput output = moveDecision(&input);
+            const auto end = Clock::now();
+            cold_start_ns[bucket_index][kind] = elapsed_ns(begin, end);
+            if (!legal(output)) {
+                ++illegal_outputs;
+            }
         }
-        for (int action : output.actions) {
-            output_checksum = output_checksum * 7U +
-                              static_cast<unsigned long long>(action + 1);
+
+        reset_persistent_state(g_state);
+        for (int warmup = 0; warmup < warmup_samples; ++warmup) {
+            const int kind = warmup % KIND_COUNT;
+            const GameInput input = benchmark_input(representative_round, kind,
+                                                    rng);
+            const GameOutput output = moveDecision(&input);
+            if (!legal(output)) {
+                ++illegal_outputs;
+            }
         }
-        const double elapsed =
-            std::chrono::duration<double, std::milli>(end - begin).count();
-        milliseconds.push_back(elapsed);
-        kind_total[kind] += elapsed;
-        ++kind_count[kind];
+
+        // Within a bucket the representative round remains fixed.  This keeps
+        // early/middle/late policy stages stable while deterministic map,
+        // hazard and NPC inputs still vary on every sample.
+        for (int index = 0; index < samples_per_bucket; ++index) {
+            const int kind = index % KIND_COUNT;
+            const GameInput input =
+                benchmark_input(representative_round, kind, rng);
+            const PersistentState before = g_state;
+            const auto begin = Clock::now();
+            const GameOutput output = moveDecision(&input);
+            const auto end = Clock::now();
+            const std::uint64_t total_ns = elapsed_ns(begin, end);
+            const PersistentState after = g_state;
+
+            if (!legal(output)) {
+                ++illegal_outputs;
+            }
+            for (int action : output.actions) {
+                output_checksum = output_checksum * 7U +
+                                  static_cast<std::uint64_t>(action + 1);
+            }
+
+            total.add(total_ns);
+            by_kind[bucket_index][kind].add(total_ns);
+            by_bucket[bucket_index].add(total_ns);
+
+            const HotTiming timing = measure_hot_stages(input, before, output);
+            if (std::memcmp(&timing.output, &output, sizeof(GameOutput)) != 0) {
+                ++hot_mismatches;
+            }
+            hot[bucket_index].add(timing.observe_ns, timing.model_ns,
+                                  timing.paths_ns, timing.joint_ns,
+                                  timing.vision_ns);
+            // Restore the exact state produced by the real public call.  This
+            // makes the internal measurement observational and order-stable.
+            g_state = after;
+        }
     }
 
-    std::sort(milliseconds.begin(), milliseconds.end());
-    const auto percentile = [&milliseconds](const double fraction) {
-        const std::size_t index = static_cast<std::size_t>(
-            fraction * static_cast<double>(milliseconds.size() - 1));
-        return milliseconds[index];
-    };
-    double total = 0.0;
-    for (const double value : milliseconds) {
-        total += value;
-    }
-    std::cout << "samples=" << samples << " avg_ms=" << total / samples
-              << " p90_ms=" << percentile(0.90)
-              << " p99_ms=" << percentile(0.99)
-              << " max_ms=" << milliseconds.back()
-              << " checksum=" << output_checksum << '\n';
-    for (int kind = 0; kind < 3; ++kind) {
-        if (kind_count[kind] > 0) {
-            std::cout << "kind" << kind << "_avg_ms="
-                      << kind_total[kind] / kind_count[kind] << '\n';
+    std::cout << "CONFIG samples_per_bucket=" << samples_per_bucket
+              << " warmup_samples=" << warmup_samples
+              << " measured_samples=" << total.values.size()
+              << " buckets=early,middle,late kinds=0,1,2\n";
+    for (int bucket_index = 0; bucket_index < BUCKET_COUNT; ++bucket_index) {
+        const char* name = bucket_name(static_cast<RoundBucket>(bucket_index));
+        for (int kind = 0; kind < KIND_COUNT; ++kind) {
+            std::cout << "COLD bucket=" << name << " kind=" << kind
+                      << " ns=" << cold_start_ns[bucket_index][kind] << '\n';
         }
+        print_distribution(std::string("DIST bucket=") + name + " kind=all",
+                           by_bucket[bucket_index]);
+        for (int kind = 0; kind < KIND_COUNT; ++kind) {
+            print_distribution(std::string("DIST bucket=") + name +
+                                   " kind=" + std::to_string(kind),
+                               by_kind[bucket_index][kind]);
+        }
+        print_phase(name, "observe", hot[bucket_index].observe);
+        print_phase(name, "model", hot[bucket_index].model);
+        print_phase(name, "paths_both", hot[bucket_index].paths);
+        print_phase(name, "joint_candidates", hot[bucket_index].joint);
+        print_phase(name, "vision_postprocess", hot[bucket_index].vision);
     }
-    return 0;
+    print_distribution("SUMMARY", total);
+    std::cout << "checksum=" << output_checksum
+              << " illegal_outputs=" << illegal_outputs
+              << " hot_mismatches=" << hot_mismatches << '\n';
+
+    return illegal_outputs == 0 && hot_mismatches == 0 ? 0 : 1;
 }

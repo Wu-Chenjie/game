@@ -241,3 +241,75 @@ SHA-256=d4175dc3f04d8485b436ad3157ce004660481fccd17daf4fc7fa0eb1d682c44f
 额外分层公测矩阵选择约第 10/20/40/60/79/99 名并覆盖三图，共 4:14（样本
 胜率 22.22%），平均己方 1459.2、对手 1738.9、净负分 279.7。分地图结果为
 地图 1 `3:3`、地图 2 `1:5`、地图 3 `0:6`，后两图仍是最明确的残余弱点。
+
+## PR-11 延迟分布与热点证据
+
+PR-11 只增加测量，不修改 `player.cpp` 的策略、输出或接口。基准在同一
+translation unit 中调用已经存在的 `observe_input`、`make_model_with_memory`、
+`generate_actor_paths`、联合 `evaluate_candidate` 循环和视野后处理；每次内部
+测量前复制 `g_state`，测量后恢复真实 `moveDecision` 产生的状态，并逐字节比较
+输出。这样可以把输入观察/模型构建、双角色路径束、联合候选复评和视野后处理
+分开观察，但不能把各阶段时间解释成严格的因果剖析。
+
+```sh
+make clean && make && make test
+make benchmark
+```
+
+`make benchmark` 使用每个早/中/晚桶 384 个稳态样本、64 个显式 warmup，三种
+kind 各 128 个样本，总计 1,152 个被计入分布的真实 `moveDecision` 调用。早期、
+中期、晚期分别固定代表回合 32、220、460，保持策略阶段稳定；每个样本仍生成
+不同的确定性地图、金币、障碍、敌方/NPC 输入。warmup 和每种 kind 的 fresh-state
+cold-start 单独报告，不混入稳态 P90。输出单位是纳秒，包含 `avg/p50/p90/p95/p99/max`、
+合法性计数和机器可读的一行 `SUMMARY`。
+
+一次 macOS release 原始记录（`g++ -O2 -Wall -Wextra -Werror`）如下：
+
+```text
+CONFIG samples_per_bucket=384 warmup_samples=64 measured_samples=1152 buckets=early,middle,late kinds=0,1,2
+COLD bucket=early kind=0 ns=725375
+COLD bucket=early kind=1 ns=818792
+COLD bucket=early kind=2 ns=927375
+COLD bucket=middle kind=0 ns=601250
+COLD bucket=middle kind=1 ns=725583
+COLD bucket=middle kind=2 ns=789750
+COLD bucket=late kind=0 ns=589500
+COLD bucket=late kind=1 ns=778084
+COLD bucket=late kind=2 ns=840083
+DIST bucket=early kind=all samples=384 avg_ns=723888 p50_ns=748708 p90_ns=821167 p95_ns=843417 p99_ns=886250 max_ns=1013084
+DIST bucket=middle kind=all samples=384 avg_ns=722799 p50_ns=755583 p90_ns=823041 p95_ns=840958 p99_ns=901792 max_ns=1483500
+DIST bucket=late kind=all samples=384 avg_ns=720846 p50_ns=754167 p90_ns=816083 p95_ns=830375 p99_ns=923250 max_ns=1212125
+HOT_SUMMARY bucket=early phase=observe samples=384 avg_ns=402 p50_ns=375 p90_ns=417 p95_ns=500 p99_ns=625 max_ns=1625
+HOT_SUMMARY bucket=early phase=model samples=384 avg_ns=187148 p50_ns=184833 p90_ns=194125 p95_ns=198208 p99_ns=243708 max_ns=353208
+HOT_SUMMARY bucket=early phase=paths_both samples=384 avg_ns=192396 p50_ns=189583 p90_ns=213667 p95_ns=221042 p99_ns=253417 max_ns=291708
+HOT_SUMMARY bucket=early phase=joint_candidates samples=384 avg_ns=319483 p50_ns=317583 p90_ns=408167 p95_ns=413792 p99_ns=438459 max_ns=480458
+HOT_SUMMARY bucket=early phase=vision_postprocess samples=384 avg_ns=23 p50_ns=0 p90_ns=42 p95_ns=42 p99_ns=125 max_ns=2834
+SUMMARY samples=1152 avg_ns=722511 p50_ns=753833 p90_ns=820000 p95_ns=839791 p99_ns=901792 max_ns=1483500
+checksum=16988285497767996352 illegal_outputs=0 hot_mismatches=0
+```
+
+同一构建立即重复一次，checksum 仍为 `16988285497767996352`，且两次均为
+`illegal_outputs=0 hot_mismatches=0`。两次总平均分别为 722,511 ns 和 723,379 ns，
+P90 分别为 820,000 ns 和 822,083 ns；P99 为 901,792 ns 和 941,417 ns。微秒级
+调度、频率和系统负载会影响尾部，故后续比较必须固定机器、编译器、输入种子和
+warmup 口径；该基准只建立可重复门槛，不声称消除噪声。
+
+在上述原始记录中，早期桶热点 P90 约为：模型构建 194,125 ns、双角色路径束
+213,667 ns、联合候选复评 408,167 ns、视野后处理 42 ns；输入观察约 417 ns。
+三类主要规划阶段的平均值约为模型 187 us、路径束 192 us、联合复评 319 us，
+因此联合复评和路径束是优先剖析对象；这是强关联证据，不是对整体延迟的因果
+分解。视野后处理在该输入族中通常命中同轮缓存，不能据此推断所有平台输入的
+视野开销。
+
+## 先后手与平台延迟观察
+
+主线程最终 27 局、13,500 回合日志显示：己方整局 P90 约 1.12--1.37 ms，
+对手约 0.00019--0.0239 ms；己方在这批日志中为 `0/13,500` 先手。先后手与
+P90 低值之间存在很强关联，且先手样本的结果优势很大，但当前日志同时混有
+地图、对手、输入内容和平台调度差异，不能单凭相关性断言因果。日志时间字段
+以纳秒为单位，文档中的毫秒/微秒均为单位换算，不能把时间量级误读成收益或胜率。
+下一步需要平台控制先后手、地图、对手和同一候选的 A/B 试验验证。
+
+PR-12 的行为等价门槛建议为：在相同输入族和平台条件下，P90 至少降低 35%，
+并保持 checksum、合法性和平台收益不退化。若仍未跨过对手延迟阈值，PR-13
+才考虑有界策略简化；PR-11 本身不做任何性能或策略优化。
