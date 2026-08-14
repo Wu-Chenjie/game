@@ -97,6 +97,9 @@ struct Model {
     int terrain[GRID_SIZE][GRID_SIZE];
     int terrain_last_seen[GRID_SIZE][GRID_SIZE];
     bool current_visible[GRID_SIZE][GRID_SIZE];
+    bool all_visible;
+    bool no_bomb_or_trample;
+    bool fast_visible_execution;
     int dynamic_tiles[GRID_SIZE][GRID_SIZE];
     int npc_count[GRID_SIZE][GRID_SIZE];
     bool enemy_block[GRID_SIZE][GRID_SIZE];
@@ -120,6 +123,8 @@ struct Model {
     long long region_guidance[GRID_SIZE][GRID_SIZE];
     long long nearby_gold_value[GRID_SIZE][GRID_SIZE];
     long long nearby_gold_value_hard[GRID_SIZE][GRID_SIZE];
+    Position dynamic_gold_positions[GRID_SIZE * GRID_SIZE];
+    int dynamic_gold_count;
     int central_distance[GRID_SIZE][GRID_SIZE];
     unsigned char view_overlap[GRID_SIZE][GRID_SIZE][GRID_SIZE][GRID_SIZE];
     unsigned char unknown_view_overlap[GRID_SIZE][GRID_SIZE][GRID_SIZE]
@@ -755,11 +760,16 @@ Model make_model_with_memory(const GameInput* input,
     model.starting_gold[1] = input->my_units_gold[1] > 0
                                  ? static_cast<long long>(input->my_units_gold[1])
                                  : 0;
+    model.dynamic_gold_count = 0;
+    model.all_visible = true;
 
     for (int row = 0; row < GRID_SIZE; ++row) {
         for (int col = 0; col < GRID_SIZE; ++col) {
             const int cell = input->grid[row][col];
             model.current_visible[row][col] = cell != TERRAIN_UNKNOWN;
+            if (!model.current_visible[row][col]) {
+                model.all_visible = false;
+            }
             if (memory != nullptr) {
                 model.terrain[row][col] = memory->terrain[row][col];
                 model.terrain_last_seen[row][col] =
@@ -809,6 +819,10 @@ Model make_model_with_memory(const GameInput* input,
                         (cell == -3 || cell > 0)
                     ? cell
                     : 0;
+            if (model.dynamic_tiles[row][col] > 0) {
+                model.dynamic_gold_positions[model.dynamic_gold_count++] =
+                    Position{row, col};
+            }
             model.npc_count[row][col] = 0;
             model.enemy_block[row][col] = false;
         }
@@ -905,6 +919,36 @@ int prefix_rectangle_sum(const int prefix[GRID_SIZE + 1][GRID_SIZE + 1],
     return prefix[row_high + 1][col_high + 1] -
            prefix[row_low][col_high + 1] - prefix[row_high + 1][col_low] +
            prefix[row_low][col_low];
+}
+
+struct GeometryCache {
+    bool initialized;
+    unsigned char view_overlap[GRID_SIZE][GRID_SIZE][GRID_SIZE][GRID_SIZE];
+    int central_distance[GRID_SIZE][GRID_SIZE];
+};
+
+GeometryCache g_geometry_cache{};
+
+void ensure_geometry_cache() {
+    if (g_geometry_cache.initialized) {
+        return;
+    }
+    for (int row0 = 0; row0 < GRID_SIZE; ++row0) {
+        for (int col0 = 0; col0 < GRID_SIZE; ++col0) {
+            const Position lhs{row0, col0};
+            for (int row1 = 0; row1 < GRID_SIZE; ++row1) {
+                for (int col1 = 0; col1 < GRID_SIZE; ++col1) {
+                    const Position rhs{row1, col1};
+                    g_geometry_cache.view_overlap[row0][col0][row1][col1] =
+                        static_cast<unsigned char>(
+                            view_overlap_count(lhs, rhs));
+                }
+            }
+            g_geometry_cache.central_distance[row0][col0] =
+                distance_to_region(lhs, REGION_CENTER);
+        }
+    }
+    g_geometry_cache.initialized = true;
 }
 
 int compute_region_dynamic_confidence(const Model& model, const int region) {
@@ -1024,6 +1068,22 @@ long long miner_preference(const Model& model, const int actor) {
 }
 
 void prepare_model_metrics(Model& model) {
+    ensure_geometry_cache();
+    model.no_bomb_or_trample = model.all_visible;
+    model.fast_visible_execution = model.all_visible;
+    for (int row = 0; row < GRID_SIZE; ++row) {
+        for (int col = 0; col < GRID_SIZE; ++col) {
+            if (model.terrain[row][col] == TERRAIN_UNKNOWN ||
+                model.npc_count[row][col] >= 3) {
+                model.fast_visible_execution = false;
+            }
+            if (model.terrain[row][col] == TERRAIN_UNKNOWN ||
+                model.dynamic_tiles[row][col] == -3 ||
+                model.npc_count[row][col] >= 3) {
+                model.no_bomb_or_trample = false;
+            }
+        }
+    }
     for (int region = 0; region < REGION_COUNT; ++region) {
         model.region_dynamic_confidence[region] =
             compute_region_dynamic_confidence(model, region);
@@ -1044,13 +1104,20 @@ void prepare_model_metrics(Model& model) {
             model.unknown_view_count[row][col] = prefix_rectangle_sum(
                 unknown_prefix, view_low(row), view_high(row), view_low(col),
                 view_high(col));
-            model.central_distance[row][col] =
-                distance_to_region(endpoint, REGION_CENTER);
 
             long long stale_gold = 0;
             long long hazard = 0;
-            for (int hint_row = 0; hint_row < GRID_SIZE; ++hint_row) {
-                for (int hint_col = 0; hint_col < GRID_SIZE; ++hint_col) {
+            const int hint_row_low = row - 4 > 0 ? row - 4 : 0;
+            const int hint_row_high =
+                row + 4 < GRID_SIZE ? row + 4 : GRID_SIZE - 1;
+            const int hint_col_low = col - 4 > 0 ? col - 4 : 0;
+            const int hint_col_high =
+                col + 4 < GRID_SIZE ? col + 4 : GRID_SIZE - 1;
+            if (!model.all_visible) {
+                for (int hint_row = hint_row_low; hint_row <= hint_row_high;
+                     ++hint_row) {
+                    for (int hint_col = hint_col_low;
+                         hint_col <= hint_col_high; ++hint_col) {
                     const int distance =
                         absolute_difference(row, hint_row) +
                         absolute_difference(col, hint_col);
@@ -1097,6 +1164,7 @@ void prepare_model_metrics(Model& model) {
                         hazard += 12LL * stale_confidence(enemy_age) /
                                   (100 * (distance + 1));
                     }
+                    }
                 }
             }
             model.stale_gold_hint[row][col] =
@@ -1111,9 +1179,11 @@ void prepare_model_metrics(Model& model) {
             const int row_high = row + 3 < GRID_SIZE ? row + 3 : GRID_SIZE - 1;
             const int col_low = col - 3 > 0 ? col - 3 : 0;
             const int col_high = col + 3 < GRID_SIZE ? col + 3 : GRID_SIZE - 1;
-            for (int gold_row = row_low; gold_row <= row_high; ++gold_row) {
-                for (int gold_col = col_low; gold_col <= col_high;
-                     ++gold_col) {
+            if (model.dynamic_gold_count > 0) {
+                for (int gold_row = row_low; gold_row <= row_high;
+                     ++gold_row) {
+                    for (int gold_col = col_low; gold_col <= col_high;
+                         ++gold_col) {
                     const int distance =
                         absolute_difference(row, gold_row) +
                         absolute_difference(col, gold_col);
@@ -1127,6 +1197,7 @@ void prepare_model_metrics(Model& model) {
                     nearby_gold += contribution;
                     if (!model.enemy_block[gold_row][gold_col]) {
                         nearby_gold_hard += contribution;
+                    }
                     }
                 }
             }
@@ -1164,30 +1235,35 @@ void prepare_model_metrics(Model& model) {
         }
     }
 
-    for (int row0 = 0; row0 < GRID_SIZE; ++row0) {
-        for (int col0 = 0; col0 < GRID_SIZE; ++col0) {
-            const Position lhs{row0, col0};
-            for (int row1 = 0; row1 < GRID_SIZE; ++row1) {
-                for (int col1 = 0; col1 < GRID_SIZE; ++col1) {
-                    const Position rhs{row1, col1};
-                    model.view_overlap[row0][col0][row1][col1] =
-                        static_cast<unsigned char>(view_overlap_count(lhs, rhs));
-                    const int row_low =
-                        view_low(row0) > view_low(row1) ? view_low(row0)
-                        : view_low(row1);
-                    const int row_high =
-                        view_high(row0) < view_high(row1) ? view_high(row0)
-                                                           : view_high(row1);
-                    const int col_low =
-                        view_low(col0) > view_low(col1) ? view_low(col0)
-                        : view_low(col1);
-                    const int col_high =
-                        view_high(col0) < view_high(col1) ? view_high(col0)
-                                                           : view_high(col1);
-                    model.unknown_view_overlap[row0][col0][row1][col1] =
-                        static_cast<unsigned char>(prefix_rectangle_sum(
-                            unknown_prefix, row_low, row_high, col_low,
-                            col_high));
+    std::memcpy(model.central_distance, g_geometry_cache.central_distance,
+                sizeof(model.central_distance));
+    std::memcpy(model.view_overlap, g_geometry_cache.view_overlap,
+                sizeof(model.view_overlap));
+    if (unknown_prefix[GRID_SIZE][GRID_SIZE] == 0) {
+        std::memset(model.unknown_view_overlap, 0,
+                    sizeof(model.unknown_view_overlap));
+    } else {
+        for (int row0 = 0; row0 < GRID_SIZE; ++row0) {
+            for (int col0 = 0; col0 < GRID_SIZE; ++col0) {
+                for (int row1 = 0; row1 < GRID_SIZE; ++row1) {
+                    for (int col1 = 0; col1 < GRID_SIZE; ++col1) {
+                        const int row_low =
+                            view_low(row0) > view_low(row1) ? view_low(row0)
+                            : view_low(row1);
+                        const int row_high =
+                            view_high(row0) < view_high(row1) ? view_high(row0)
+                                                               : view_high(row1);
+                        const int col_low =
+                            view_low(col0) > view_low(col1) ? view_low(col0)
+                            : view_low(col1);
+                        const int col_high =
+                            view_high(col0) < view_high(col1) ? view_high(col0)
+                                                               : view_high(col1);
+                        model.unknown_view_overlap[row0][col0][row1][col1] =
+                            static_cast<unsigned char>(prefix_rectangle_sum(
+                                unknown_prefix, row_low, row_high, col_low,
+                                col_high));
+                    }
                 }
             }
         }
@@ -1197,6 +1273,9 @@ void prepare_model_metrics(Model& model) {
     const long long preference1 = miner_preference(model, 1);
     model.miner_actor = preference0 >= preference1 ? 0 : 1;
     model.explorer_actor = 1 - model.miner_actor;
+    model.fast_visible_execution = model.fast_visible_execution &&
+                                   model.enemy_count == 0 &&
+                                   !model.enemy_soft_active;
 }
 
 Simulation make_simulation(const Model& model) {
@@ -1275,6 +1354,88 @@ void execute_step(const Model& model, Simulation& simulation, const int actor,
                   SimulationStats& stats,
                   const EnemyTiming timing = OUR_TURN_FIRST) {
     if (action == 4) {
+        return;
+    }
+
+    if (model.fast_visible_execution) {
+        const Position current = simulation.positions[actor];
+        const Position target{current.row + DR[action],
+                              current.col + DC[action]};
+        if (blocked_target(model, simulation, actor, target, timing)) {
+            return;
+        }
+        simulation.positions[actor] = target;
+        ++stats.moved_steps;
+        ++stats.actor_moved_steps[actor];
+
+        const int tile = dynamic_tile_at(model, simulation, target.row,
+                                         target.col);
+        if (tile > 0) {
+            const long long pickup = pickup_amount(tile);
+            simulation.gold[actor] += pickup;
+            stats.collected += pickup;
+            set_dynamic_tile(model, simulation, target.row, target.col,
+                             tile - static_cast<int>(pickup));
+        } else if (tile == -3) {
+            ++stats.unsafe_steps;
+            const long long loss = bomb_loss(simulation.gold[actor]);
+            simulation.gold[actor] -= loss;
+            stats.bomb_loss += loss;
+            set_dynamic_tile(model, simulation, target.row, target.col, 0);
+        }
+        return;
+    }
+
+    if (model.no_bomb_or_trample) {
+        const Position current = simulation.positions[actor];
+        const Position target{current.row + DR[action],
+                              current.col + DC[action]};
+        if (blocked_target(model, simulation, actor, target, timing)) {
+            if (timing == OUR_TURN_FIRST && model.enemy_count > 0 &&
+                in_bounds(target.row, target.col) &&
+                model.terrain[target.row][target.col] != TERRAIN_WALL &&
+                model.enemy_block[target.row][target.col]) {
+                stats.enemy_collision_attempted = true;
+            }
+            return;
+        }
+
+        simulation.positions[actor] = target;
+        ++stats.moved_steps;
+        ++stats.actor_moved_steps[actor];
+
+        int enemy_risk = 0;
+        if (model.enemy_count > 0 || model.enemy_soft_active) {
+            enemy_risk = enemy_soft_risk_at(model, target, timing);
+            if (enemy_risk > 0) {
+                stats.enemy_path_penalty += enemy_risk / 4 + 1;
+            }
+        }
+        int soft_risk = 0;
+        if (timing == OUR_TURN_FIRST && model.enemy_count > 0) {
+            soft_risk = enemy_soft_risk_at(model, target, OUR_TURN_SECOND);
+            if (soft_risk > 0) {
+                stats.soft_enemy_path_penalty += soft_risk / 4 + 1;
+            }
+        }
+
+        const int tile = dynamic_tile_at(model, simulation, target.row,
+                                         target.col);
+        if (tile > 0) {
+            const long long pickup = pickup_amount(tile);
+            simulation.gold[actor] += pickup;
+            stats.collected += pickup;
+            if (enemy_risk > 0) {
+                stats.enemy_competition_penalty +=
+                    pickup * enemy_risk / 100;
+            }
+            if (soft_risk > 0) {
+                stats.soft_enemy_competition_penalty +=
+                    pickup * soft_risk / 100;
+            }
+            set_dynamic_tile(model, simulation, target.row, target.col,
+                             tile - static_cast<int>(pickup));
+        }
         return;
     }
 
@@ -1689,20 +1850,20 @@ long long reachable_gold_potential(const Model& model,
     }
     const Position origin = simulation.positions[actor];
     long long value = 0;
-    for (int row = 0; row < GRID_SIZE; ++row) {
-        for (int col = 0; col < GRID_SIZE; ++col) {
-            const int distance = absolute_difference(origin.row, row) +
-                                 absolute_difference(origin.col, col);
-            if (distance <= 0 || distance > remaining_steps ||
-                model.terrain[row][col] == TERRAIN_WALL) {
-                continue;
-            }
-            const int amount =
-                dynamic_tile_at(model, simulation, row, col);
+    for (int index = 0; index < model.dynamic_gold_count; ++index) {
+        const Position position = model.dynamic_gold_positions[index];
+        const int row = position.row;
+        const int col = position.col;
+        const int distance = absolute_difference(origin.row, row) +
+                             absolute_difference(origin.col, col);
+        if (distance <= 0 || distance > remaining_steps ||
+            model.terrain[row][col] == TERRAIN_WALL) {
+            continue;
+        }
+        const int amount = dynamic_tile_at(model, simulation, row, col);
             if (amount > 0) {
                 value += pickup_amount(amount) * 10000 / (distance + 1);
             }
-        }
     }
     return value;
 }
