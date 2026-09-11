@@ -1,6 +1,8 @@
 # GoldRush 2.0 C++ 选手 Makefile
-# make        -> 编译出 player.so
-# make clean  -> 清理产物
+# make                 -> 严格编译 player.so
+# make check           -> 单元测试
+# make final-check     -> clean 后完成提交前全量校验
+# make clean           -> 清理所有本地产物
 
 CXX      = g++
 CXXFLAGS = -std=c++17 -O2 -march=native -fPIC -Wall -Wextra -Werror
@@ -18,6 +20,8 @@ SAN_TEST_TARGET = tests/test_player_san
 SAN_FUZZ_TARGET = tests/fuzz_player_san
 
 all: $(TARGET)
+
+strict-build: $(TARGET)
 
 $(TARGET): $(SRC) game_api.h
 	$(CXX) $(CXXFLAGS) -shared -o $(TARGET) $(SRC)
@@ -63,4 +67,23 @@ sanitize: sanitize-test sanitize-fuzz
 
 check: test
 
-.PHONY: all clean test fuzz benchmark sanitize-test sanitize-fuzz sanitize check
+release-check: test benchmark fuzz
+
+artifact-check: $(TARGET)
+	@nm -g $(TARGET) | awk \
+		'($$NF == "moveDecision" || $$NF == "_moveDecision") && \
+		 $$(NF - 1) == "T" { found += 1 } END { exit found == 1 ? 0 : 1 }'
+	@test "$$(wc -c < $(TARGET))" -lt 16777216
+	@echo "artifact=$$(pwd)/$(TARGET) bytes=$$(wc -c < $(TARGET) | tr -d ' ') abi=moveDecision"
+
+# Recursive invocations keep the sequence deterministic even under make -j:
+# cleanup, strict shared library, release checks, full sanitizer, final ABI/size.
+final-check:
+	$(MAKE) clean
+	$(MAKE) strict-build
+	$(MAKE) release-check
+	$(MAKE) sanitize
+	$(MAKE) artifact-check
+
+.PHONY: all strict-build clean test fuzz benchmark sanitize-test sanitize-fuzz \
+	sanitize check release-check artifact-check final-check
